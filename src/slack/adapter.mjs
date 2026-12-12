@@ -50,6 +50,7 @@ export class SlackAdapter {
     this.botUserId = null;
     this.authVerified = false; // posting is refused until this is true.
     this.replyHandler = () => {};
+    this.activityHandler = null;
     this.socket = null;
   }
 
@@ -65,6 +66,11 @@ export class SlackAdapter {
 
   onHumanReply(cb) {
     this.replyHandler = cb;
+  }
+
+  /** cb(tsMs): any new message (top-level or thread) by an allowed user in the channel. */
+  onActivity(cb) {
+    this.activityHandler = cb;
   }
 
   /**
@@ -123,8 +129,11 @@ export class SlackAdapter {
     if (event.subtype) return; // bot_message, message_changed, message_deleted, ...
     if (event.bot_id) return; // posted by a bot (including us): no loops.
     if (!event.user || event.user === this.botUserId) return;
-    if (!event.thread_ts) return; // only replies inside a question thread.
     if (!this.allowedUsers.has(event.user)) return; // allow-list, fail closed.
+    // Presence signal only (Slack's own message time); never forwarded.
+    const tsMs = Number(event.ts) * 1000;
+    if (this.activityHandler && Number.isFinite(tsMs) && tsMs > 0) this.activityHandler(tsMs);
+    if (!event.thread_ts) return; // only replies inside a question thread.
 
     this.replyHandler({
       threadRef: event.thread_ts,
@@ -155,6 +164,34 @@ export class SlackAdapter {
       channel: channelId || this.channelId,
       thread_ts: threadRef,
       text: body,
+      unfurl_links: false,
+      unfurl_media: false,
+    });
+  }
+
+  /**
+   * One plain top-level reminder that a session is blocked on the dashboard.
+   * Carries no request text; replies to it are never routed anywhere.
+   */
+  async postReminder({ sessionId, sessionLabel, kind, waitedMinutes, dashboardUrl, route }) {
+    this.#requireVerified();
+    if (route && (route.team !== this.teamId || route.channel !== this.channelId)) {
+      throw new Error("Slack route changed; reminder dropped");
+    }
+    const label = sessionLabel || {};
+    const what = kind === "approval" ? "an approval" : "an answer";
+    const base = dashboardBase(dashboardUrl);
+    const link = base ? `\n<${base}/desktop#/session/${encodeURIComponent(sessionId)}|Open the session in the desktop>` : "";
+    const mins = Math.round(waitedMinutes);
+    const waiting = mins >= 1 ? `has been waiting ${mins} min for ${what}` : `is waiting for ${what}`;
+    const text =
+      `:hourglass: *AoE Channels — ${escapeMrkdwn(label.title || "(untitled session)")}* ` +
+      `(\`${escapeMrkdwn(label.tool || "agent")}\`, session \`${escapeMrkdwn(label.shortId || "")}\`) ` +
+      `${waiting}.\n` +
+      `_Answer it in the AoE dashboard only; replies here are not delivered._${link}`;
+    await this.#api("chat.postMessage", {
+      channel: this.channelId,
+      text,
       unfurl_links: false,
       unfurl_media: false,
     });
@@ -198,4 +235,17 @@ export class SlackAdapter {
     }
     return json;
   }
+}
+
+/** http(s) origin and path only: no credentials, query or fragment ever reach Slack. */
+function dashboardBase(url) {
+  let u;
+  try {
+    u = new URL(String(url || ""));
+  } catch {
+    return "";
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+  const out = `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
+  return /[<>|\s]/.test(out) ? "" : out;
 }

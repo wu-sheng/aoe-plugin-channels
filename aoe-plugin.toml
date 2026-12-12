@@ -1,6 +1,6 @@
 id = "ws.remotedev.aoe.channels"
 name = "AoE Channels"
-version = "0.2.0"
+version = "0.3.0"
 api_version = 26
 aoe_version = ">=1.28.0, <2.0.0"
 description = "Ask a human in Slack from inside an AoE session, and route their reply back to that exact session. Explicit MCP ask/reply tools with an optional delay that checks local dashboard event metadata."
@@ -71,6 +71,40 @@ type = "integer"
 default = 0
 min = 0
 max = 3600
+
+[[settings]]
+key = "dashboard_activity_window_seconds"
+label = "Adaptive delivery: dashboard activity window (seconds)"
+description = "0 keeps the fixed dashboard-first wait. Above 0, enables adaptive delivery: questions stay out of Slack while the user was active in the dashboard within this many seconds, and go to Slack at once when the desktop reports Leaving/offline or the user was active in Slack more recently."
+type = "integer"
+default = 0
+min = 0
+max = 86400
+
+[[settings]]
+key = "slack_activity_window_seconds"
+label = "Adaptive delivery: Slack activity window (seconds)"
+description = "After a message from an allowed user in the channel, questions from every session go to Slack immediately for this many seconds."
+type = "integer"
+default = 300
+min = 0
+max = 86400
+
+[[settings]]
+key = "blocking_question_timeout_seconds"
+label = "Adaptive delivery: blocking question timeout (seconds)"
+description = "A blocking question (or a pending dashboard approval) raised while the user is active in the dashboard is sent to Slack once if still unanswered this long after it was created."
+type = "integer"
+default = 1800
+min = 1
+max = 86400
+
+[[settings]]
+key = "dashboard_url"
+label = "Dashboard URL"
+description = "Optional HTTPS origin of the AoE dashboard (e.g. https://example.com). Reminders link to /desktop#/session/{id} on it."
+type = "string"
+default = ""
 
 [runtime]
 kind = "command"

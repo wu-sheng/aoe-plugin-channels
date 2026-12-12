@@ -12,11 +12,11 @@ After setup, start a new structured session and tell the agent:
 
 The Slack message includes the AoE session title, agent, a short session ID, and a question ID. The bot has one Slack identity across sessions. Each question that reaches Slack starts its own thread.
 
-- **`ask`** returns a question ID and asks the agent to end its turn. It posts immediately unless you enable the [dashboard wait](#dashboard-first-wait).
+- **`ask`** returns a question ID and asks the agent to end its turn. It posts immediately unless you enable the [dashboard wait](#dashboard-first-wait) or [adaptive delivery](#adaptive-delivery).
 - **A human thread reply** from an allowed user goes to the session that asked. AoE can resume a stopped session or queue the reply while the agent works.
 - **`reply`** lets the originating session send a follow-up in the same thread. The agent must call this tool to send an answer back to Slack.
 
-Ordinary chat, progress updates, and transcripts stay out of Slack. The plugin does not automatically forward an agent's built-in question prompts. Tell the agent when to use `ask`. A new top-level Slack message does not start an agent session.
+Ordinary chat, progress updates, and transcripts stay out of Slack. With adaptive delivery enabled, the plugin can send a link to an unanswered native choice or approval. It leaves the question text and options in AoE. Tell the agent when to use `ask`. A new top-level Slack message does not start an agent session.
 
 ## Requirements
 
@@ -74,9 +74,48 @@ Restart the daemon after installation or a credential change. For a managed daem
 
 The worker requires both tokens, a workspace, a channel, and at least one allowed user. It verifies the bot's workspace with `auth.test` before posting. Check `aoe plugin logs ws.remotedev.aoe.channels` for the worker log path if setup fails.
 
+## Adaptive delivery
+
+Version 0.3 adds an optional integration with [Remote Dev Desktop](https://github.com/wu-sheng/remote-dev-desktop). The desktop's **Profile** menu controls all sessions for one workstation. Reply routing remains specific to the thread that asked.
+
+Add these settings to the same plugin settings table above. Replace the example origin with the HTTPS origin of your desktop. A value of 0 for `dashboard_activity_window_seconds` (the default) disables this integration and native reminders.
+
+```toml
+dashboard_wait_seconds = 120
+dashboard_activity_window_seconds = 1800
+slack_activity_window_seconds = 300
+blocking_question_timeout_seconds = 1800
+dashboard_url = "https://desktop.example.org"
+```
+
+**Leaving** immediately sends new questions to Slack. The next check also releases pending questions after checking for answers. Leaving persists through Slack conversations, inactivity and restarts. Choose **Auto** or type or answer in the desktop's dashboard to return.
+
+**Auto** uses these settings across all agents.
+
+| Situation | Slack delivery |
+| --- | --- |
+| No desktop tab online | Immediately |
+| Open but idle tab | After two minutes without a dashboard answer |
+| Recent explicit input in the dashboard | Quiet for 30 minutes. A choice that blocks work can still generate one reminder 30 minutes after it was raised. |
+| More recent message from an allowed Slack user | Immediately for five minutes after the last message in the configured channel, unless the user returns to the dashboard |
+
+A top-level Slack message counts as activity only. It starts no session. For an MCP question, any dashboard prompt in the same session after the ask counts as an answer. Use `ask(question, blocking=true)` when the user must make a decision before work can continue. A blocking deadline runs from the question's creation. Activity in another session does not restart it.
+
+### Native questions and approvals
+
+The worker checks AoE 1.28's local event metadata for unresolved form questions and approvals in live sessions. It pairs requests and answers by their IDs. The Slack reminder identifies the session and includes a link if `dashboard_url` is configured. Resolve the request **on the dashboard**. A Slack reply to this reminder cannot approve an action. The worker does not send native question text, tools, options or answers to Slack.
+
+The worker checks about every five seconds while configured. It records native reminder IDs before posting to avoid repeats after a restart. Delivery is best effort. A failed post can lose a reminder. Old requests from before a destination change and requests older than twice the blocking timeout or one hour, whichever is longer, are skipped.
+
+### Desktop activity data
+
+The desktop and worker run under the same workstation account. The desktop writes the mode, online flag and activity and update timestamps to `~/.local/state/remote-dev-desktop/channels.json`. Only tabs using the desktop frame send heartbeats. Full-screen plain AoE windows cannot report their presence this way. A missing or stale state file falls back to the fixed wait when there is no recent Slack activity.
+
+With adaptive delivery enabled, the worker reads session-scoped metadata in `acp_events.db` periodically. It keeps the timestamp of the most recent authorized Slack message for the configured workspace and channel, and bounded native reminder records in plugin storage. The worker does not store typed input for presence checks.
+
 ## Dashboard-first wait
 
-Set `dashboard_wait_seconds = 120` to give the user two minutes to answer on the website. The setting accepts 1 to 3600 seconds. The default of 0 posts immediately and skips the event database.
+With adaptive delivery off, set `dashboard_wait_seconds = 120` to give the user two minutes to answer on the website. The setting accepts 1 to 3600 seconds. The default of 0 posts immediately and skips the event database.
 
 1. When an agent calls `ask`, the worker saves the latest event sequence number for that session. The tool returns a question ID and tells the agent to show the question once in chat and end its turn.
 2. At the deadline, the worker checks for a later `UserPromptSent` event from the dashboard in that session. It excludes synthetic prompts and messages relayed from other sessions or plugins. Any qualifying message counts, even if it changes the subject. Opening a tab, reading, typing without sending, or answering in a different session leaves the timer running.

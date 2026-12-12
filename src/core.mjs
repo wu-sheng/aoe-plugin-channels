@@ -62,6 +62,7 @@ export class ChannelService {
     this.now = now;
     this.timers = timers ?? { setTimeout, clearTimeout };
     this.deadlineTimers = new Map(); // questionId -> timer handle
+    this.adaptive = null; // set by Adaptive (adaptive global delivery)
     channel.onHumanReply((reply) => this.#onHumanReply(reply));
   }
 
@@ -70,10 +71,22 @@ export class ChannelService {
     return this.pending && this.dashboard && Number.isInteger(n) && n > 0 ? n : 0;
   }
 
+  #adaptiveOn() {
+    return !!this.adaptive?.enabled() && !!this.dashboard;
+  }
+
   tools() {
     const wait = this.#waitSeconds();
-    const askDescription =
-      wait > 0
+    const adaptive = this.#adaptiveOn();
+    const askDescription = adaptive
+      ? "Ask the human a question and get their answer back in this session. " +
+        "Call this tool first; its result tells you what to do next, then END YOUR TURN. " +
+        "AoE Channels posts the question to the configured team channel when the human seems to be away from the AoE " +
+        "dashboard, and holds it while they are using the dashboard; an answer in the dashboard for this session " +
+        "cancels it, and a reply in Slack arrives here as a new message. Set blocking=true only when you cannot " +
+        "continue any useful work without the answer. " +
+        "Use this only when you genuinely need a human decision, approval, or information you cannot obtain yourself."
+      : wait > 0
         ? "Ask the human a question and get their answer back in this session. " +
           "Call this tool first; its result tells you what to show the user (the question, once) before you END YOUR TURN. " +
           `The human may answer in the AoE dashboard; if they do not within ${wait} seconds, the same question ` +
@@ -83,7 +96,7 @@ export class ChannelService {
           "Asynchronous: it returns a question_id immediately and you should END YOUR TURN. " +
           "When a human replies, their message is delivered to this session as a new message. " +
           "Use this only when you genuinely need a human decision, approval, or information you cannot obtain yourself.";
-    return [
+    const tools = [
       {
         name: TOOL_ASK,
         description: askDescription,
@@ -99,6 +112,15 @@ export class ChannelService {
           additionalProperties: false,
         },
       },
+    ];
+    if (adaptive) {
+      tools[0].inputSchema.properties.blocking = {
+        type: "boolean",
+        description:
+          "Default false. true only if this choice prevents you from doing any further work until it is answered.",
+      };
+    }
+    return tools.concat([
       {
         name: TOOL_REPLY,
         description:
@@ -117,7 +139,7 @@ export class ChannelService {
           additionalProperties: false,
         },
       },
-    ];
+    ]);
   }
 
   listTools() {
@@ -163,6 +185,14 @@ export class ChannelService {
     return this.#labelFrom(sessions, sessionId);
   }
 
+  labelFor(sessions, sessionId) {
+    return this.#labelFrom(sessions ?? [], sessionId);
+  }
+
+  isLive(s) {
+    return ChannelService.#isLive(s);
+  }
+
   #labelFrom(sessions, sessionId) {
     const me = sessions.find((s) => s && s.id === sessionId);
     const title = (me?.title || "").trim() || "(untitled session)";
@@ -175,6 +205,7 @@ export class ChannelService {
   async #ask(sessionId, args) {
     const question = typeof args.question === "string" ? args.question.trim() : "";
     if (!question) return textResult("`question` is required and must be a non-empty string.", true);
+    if (this.#adaptiveOn()) return this.#askAdaptive(sessionId, question, args.blocking === true);
     if (this.#waitSeconds() > 0) return this.#askDashboardFirst(sessionId, question);
     const questionId = this.newId();
     await this.#postNow(sessionId, questionId, question);
@@ -218,7 +249,85 @@ export class ChannelService {
   // same question id, after rechecking route and session liveness. Unknown
   // (database unreadable) never posts: the session is told instead.
 
-  async #askDashboardFirst(sessionId, question) {
+  // ---- Adaptive global delivery ----
+  //
+  // The policy (see adaptive.mjs) decides at ask time: immediate posts now
+  // (replacing a held ask of this session); otherwise the question is held in
+  // the same pending store as the v0.2 wait, and the adaptive poll decides
+  // when (if ever) it is posted, always rechecking for a dashboard answer in
+  // this session first.
+
+  async #askAdaptive(sessionId, question, blocking) {
+    let policy;
+    try {
+      policy = await this.adaptive.policy();
+    } catch {
+      policy = "wait";
+    }
+    if (policy !== "immediate") {
+      return this.#askDashboardFirst(sessionId, question, { blocking, strong: policy === "strong" });
+    }
+    const outcome = await this.pending.transact((items) => {
+      const existing = Object.keys(items).find((id) => items[id]?.session_id === sessionId) ?? null;
+      if (existing && items[existing].posting_at) return { busy: existing };
+      if (existing) delete items[existing];
+      return { superseded: existing };
+    });
+    if (outcome.busy) {
+      return textResult(
+        `Your previous question ${outcome.busy} is being posted to Slack right now. ` +
+          "This question was not recorded or sent. Try again in a moment.",
+        true,
+      );
+    }
+    if (outcome.superseded) this.#clearTimer(outcome.superseded);
+    const questionId = this.newId();
+    await this.#postNow(sessionId, questionId, question);
+    const lead = outcome.superseded
+      ? `Your earlier question ${outcome.superseded} was withdrawn before reaching Slack; this one replaces it.\n`
+      : "";
+    return textResult(lead + this.#postedText(questionId));
+  }
+
+  /** Due-ness of a held question under the current adaptive policy. */
+  // Strong is sticky per question: once seen while the user is active in the
+  // dashboard, presence fading to weak never posts it. Ordinary questions then
+  // wait for an explicit immediate policy (or expiry); blocking ones for the
+  // blocking timeout, counted from creation.
+  #heldDue(rec, policy) {
+    if (policy === "immediate") return true;
+    if (policy === "strong" && !rec.strong) rec.strong = true; // persisted by the enclosing transaction
+    const t = this.now();
+    const created = Number(rec.created_at) || 0;
+    const waitDue = created + Number(this.config.dashboardWaitSeconds || 0) * 1000;
+    if (rec.blocking) {
+      const block = Number(this.config.blockingQuestionTimeoutSeconds) * 1000;
+      return t >= (rec.strong ? created + block : waitDue);
+    }
+    return !rec.strong && t >= waitDue;
+  }
+
+  /** Adaptive poll: post every held question that is now due (at most once each). */
+  async evaluateHeld(policy) {
+    if (!this.pending || !this.#adaptiveOn()) return;
+    const ids = await this.pending.transact((items) => Object.keys(items).filter((id) => !items[id].posting_at));
+    for (const id of ids) {
+      await this.#onDeadline(id, (rec) => this.#heldDue(rec, policy)).catch(() => this.log("held question handling failed"));
+    }
+  }
+
+  /** Adaptive delivery switched on or off: v0.2 timers only run while it is off. */
+  async onModeChanged() {
+    if (!this.pending) return;
+    if (this.#adaptiveOn()) {
+      this.stopTimers();
+      return;
+    }
+    const ids = await this.pending.transact((items) => Object.keys(items).filter((id) => !items[id].posting_at));
+    for (const id of ids) this.#schedule(id);
+  }
+
+  async #askDashboardFirst(sessionId, question, adaptive = null) {
     const wait = this.#waitSeconds();
     // Every failure below is an error for the agent: nothing is posted to
     // Slack early, and an earlier pending ask of this session stays as it was.
@@ -239,7 +348,9 @@ export class ChannelService {
           const rec = items[existing];
           if (rec.posting_at) return { kind: "busy", id: existing };
           // A retried call (same question while still pending) keeps its id and deadline.
-          if (rec.question === question) return { kind: "retry", id: existing };
+          if (rec.question === question && (!adaptive || !!rec.blocking === adaptive.blocking)) {
+            return { kind: "retry", id: existing };
+          }
         }
         const baseline = await this.dashboard.baseline(sessionId);
         if (baseline === null) return { kind: "unavailable" }; // no change: the earlier ask survives
@@ -258,6 +369,7 @@ export class ChannelService {
           baseline,
           attempts: 0,
         };
+        if (adaptive) Object.assign(items[id], { blocking: adaptive.blocking, strong: adaptive.strong });
         return { kind: "new", id, superseded: existing };
       });
     } catch (err) {
@@ -292,10 +404,24 @@ export class ChannelService {
     const id = decision.id;
     const superseded = decision.superseded ?? null;
     if (superseded) this.#clearTimer(superseded);
-    this.#schedule(id);
     const lead = superseded
       ? `Your earlier question ${superseded} was withdrawn before reaching Slack; this one replaces it.\n`
       : "";
+    if (adaptive) {
+      this.adaptive.kick();
+      return textResult(
+        lead +
+          `Question recorded (question_id=${id}). It has NOT been sent to Slack yet.\n\n` +
+          "Now show the user this exact question once in your normal visible chat response " +
+          "(skip this if you already wrote it in this turn; never repeat it):\n\n" +
+          `${question}\n\n` +
+          "Then END YOUR TURN and wait. If the user answers in the AoE dashboard, Slack is never notified. " +
+          "If they appear to be away from the dashboard, this same question is posted once to " +
+          `${this.channel.describe()} with question_id=${id}, and a reply in that thread arrives here as a new message. ` +
+          `Once it is in Slack you can call \`reply\` with question_id=${id}.`,
+      );
+    }
+    this.#schedule(id);
     return textResult(
       lead +
         `Question recorded (question_id=${id}). It has NOT been sent to Slack yet.\n\n` +
@@ -336,7 +462,7 @@ export class ChannelService {
     }
   }
 
-  async #onDeadline(id) {
+  async #onDeadline(id, mayPost = null) {
     const ttlMs = this.config.questionTtlMinutes * 60_000;
     const decision = await this.pending.transact(async (items) => {
       const rec = items[id];
@@ -349,6 +475,7 @@ export class ChannelService {
         delete items[id];
         return { kind: "expired", rec };
       }
+      if (mayPost && !mayPost(rec)) return { kind: "hold" };
       const seen = await this.dashboard.sawDashboardPrompt(rec.session_id, rec.baseline);
       if (seen === true) {
         delete items[id];
@@ -517,7 +644,7 @@ export class ChannelService {
       const rec = this.pending.items[id];
       if (!rec) continue;
       if (!rec.posting_at) {
-        this.#schedule(id);
+        if (!this.#adaptiveOn()) this.#schedule(id); // the adaptive poll handles it otherwise
         continue;
       }
       // A post was in flight when the worker stopped. If the correlation exists

@@ -16,7 +16,15 @@ import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const DEFAULTS = { questionTtlMinutes: 1440, maxActiveQuestions: 200, dashboardWaitSeconds: 0 };
+const DEFAULTS = {
+  questionTtlMinutes: 1440,
+  maxActiveQuestions: 200,
+  dashboardWaitSeconds: 0,
+  dashboardActivityWindowSeconds: 0, // 0 = adaptive delivery off (v0.2 behavior)
+  slackActivityWindowSeconds: 300,
+  blockingQuestionTimeoutSeconds: 1800,
+};
+const MAX_WINDOW_SECONDS = 86400;
 const MAX_DASHBOARD_WAIT_SECONDS = 3600;
 const EMPTY_CREDENTIALS = { botToken: "", appToken: "" };
 
@@ -34,6 +42,27 @@ function asWaitSeconds(v) {
   const n = Number(v);
   if (!Number.isInteger(n) || n <= 0) return DEFAULTS.dashboardWaitSeconds;
   return Math.min(n, MAX_DASHBOARD_WAIT_SECONDS);
+}
+
+/** Whole seconds in [min, MAX_WINDOW_SECONDS], else the default. */
+function asSeconds(v, fallback, min = 0) {
+  const n = Number(v);
+  if (v === null || v === undefined || v === "" || !Number.isInteger(n) || n < min) return fallback;
+  return Math.min(n, MAX_WINDOW_SECONDS);
+}
+
+/** An https origin (no path, query, fragment or credentials), else "". */
+export function asOrigin(v) {
+  const s = asString(v);
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "https:" || u.username || u.password || u.search || u.hash) return "";
+    if (u.pathname !== "/" && u.pathname !== "") return "";
+    return u.origin;
+  } catch {
+    return "";
+  }
 }
 
 function asStringList(v) {
@@ -99,13 +128,17 @@ export async function loadConfig(host, { env = process.env, loadCredentials, log
       return null;
     }
   };
-  const [teamId, channelId, allowed, ttl, max, wait] = await Promise.all([
+  const [teamId, channelId, allowed, ttl, max, wait, webWindow, slackWindow, blockTimeout, url] = await Promise.all([
     get("team_id"),
     get("channel_id"),
     get("allowed_user_ids"),
     get("question_ttl_minutes"),
     get("max_active_questions"),
     get("dashboard_wait_seconds"),
+    get("dashboard_activity_window_seconds"),
+    get("slack_activity_window_seconds"),
+    get("blocking_question_timeout_seconds"),
+    get("dashboard_url"),
   ]);
 
   return {
@@ -117,5 +150,9 @@ export async function loadConfig(host, { env = process.env, loadCredentials, log
     questionTtlMinutes: asInt(ttl, DEFAULTS.questionTtlMinutes),
     maxActiveQuestions: asInt(max, DEFAULTS.maxActiveQuestions),
     dashboardWaitSeconds: asWaitSeconds(wait),
+    dashboardActivityWindowSeconds: asSeconds(webWindow, DEFAULTS.dashboardActivityWindowSeconds),
+    slackActivityWindowSeconds: asSeconds(slackWindow, DEFAULTS.slackActivityWindowSeconds),
+    blockingQuestionTimeoutSeconds: asSeconds(blockTimeout, DEFAULTS.blockingQuestionTimeoutSeconds, 1),
+    dashboardUrl: asOrigin(url),
   };
 }

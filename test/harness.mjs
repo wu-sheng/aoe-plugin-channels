@@ -53,6 +53,8 @@ export function makeHarness({
   now,
   env = {},
   timers,
+  presencePath,
+  readNative,
   storage: sharedStorage, // pass a Map to simulate a worker restart over the same storage
 } = {}) {
   const hostToWorker = new PassThrough();
@@ -98,6 +100,8 @@ export function makeHarness({
     output: workerToHost,
     env,
     timers,
+    presencePath,
+    readNative,
     fetchImpl,
     wsFactory,
     now,

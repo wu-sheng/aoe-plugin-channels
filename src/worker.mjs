@@ -8,6 +8,7 @@ import { Host } from "./host.mjs";
 import { CorrelationStore, PendingStore, newQuestionId } from "./store.mjs";
 import { DashboardEvents, eventsDbPath } from "./dashboard.mjs";
 import { ChannelService } from "./core.mjs";
+import { Adaptive } from "./adaptive.mjs";
 import { SlackAdapter } from "./slack/adapter.mjs";
 import { loadConfig } from "./config.mjs";
 import { createConnector, NATIVE_AGENTS } from "../connector.mjs";
@@ -25,6 +26,8 @@ export function startWorker({
   timers = { setTimeout, clearTimeout },
   DatabaseSync, // test hook; node:sqlite is loaded lazily otherwise
   loadCredentials,
+  presencePath, // desktop state file; ~/.local/state/remote-dev-desktop/channels.json otherwise
+  readNative, // test hook; ./native.mjs is loaded lazily otherwise
   log = (msg) => process.stderr.write(`[aoe-channels] ${msg}\n`),
 } = {}) {
   const peer = new Peer({ input, output, log });
@@ -35,6 +38,7 @@ export function startWorker({
 
   let adapter = null;
   let service = null;
+  let adaptive = null;
   let started = false;
   // Identity (team + both tokens) the running connection verified against.
   // Held only in memory for comparison; never logged.
@@ -63,6 +67,10 @@ export function startWorker({
           questionTtlMinutes: cfg.questionTtlMinutes,
           maxActiveQuestions: cfg.maxActiveQuestions,
           dashboardWaitSeconds: cfg.dashboardWaitSeconds,
+          dashboardActivityWindowSeconds: cfg.dashboardActivityWindowSeconds,
+          slackActivityWindowSeconds: cfg.slackActivityWindowSeconds,
+          blockingQuestionTimeoutSeconds: cfg.blockingQuestionTimeoutSeconds,
+          dashboardUrl: cfg.dashboardUrl,
         },
         log,
         newId: newQuestionId,
@@ -70,6 +78,17 @@ export function startWorker({
         dashboard,
         now,
         timers,
+      });
+      adaptive = new Adaptive({
+        host,
+        channel: adapter,
+        service,
+        dashboard,
+        now,
+        timers,
+        log,
+        statePath: presencePath,
+        readNative,
       });
     } else {
       // Routing can change without a restart; tokens come from the credentials
@@ -89,6 +108,10 @@ export function startWorker({
       service.config.questionTtlMinutes = cfg.questionTtlMinutes;
       service.config.maxActiveQuestions = cfg.maxActiveQuestions;
       service.config.dashboardWaitSeconds = cfg.dashboardWaitSeconds;
+      service.config.dashboardActivityWindowSeconds = cfg.dashboardActivityWindowSeconds;
+      service.config.slackActivityWindowSeconds = cfg.slackActivityWindowSeconds;
+      service.config.blockingQuestionTimeoutSeconds = cfg.blockingQuestionTimeoutSeconds;
+      service.config.dashboardUrl = cfg.dashboardUrl;
     }
     // Reconcile the connection with the resolved configuration. Re-verify (and
     // reconnect) when the workspace or tokens change, so posting is only ever
@@ -103,6 +126,7 @@ export function startWorker({
       started = false;
       verified = null;
     }
+    adaptive.sync();
   };
 
   // Serialize reloads: each applyConfig waits for the previous one to settle,
@@ -204,12 +228,14 @@ export function startWorker({
     await applyConfig().catch((err) => log(`settings reload failed: ${err}`));
     await resumed;
     await service?.onRouteChanged().catch(() => log("cancelling held questions failed"));
+    await service?.onModeChanged().catch(() => log("switching delivery mode failed"));
   });
 
   // Plain command invocations have no action for us; ignore them.
   peer.onNotification("plugin.command.invoke", () => {});
 
   const shutdown = async () => {
+    adaptive?.stop();
     service?.stopTimers();
     adapter?.stop();
     try {
@@ -229,6 +255,7 @@ export function startWorker({
     pending,
     getService: () => service,
     getAdapter: () => adapter,
+    getAdaptive: () => adaptive,
     getConnector: () => connector,
     shutdown,
   };
