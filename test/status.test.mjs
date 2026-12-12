@@ -11,6 +11,7 @@ import { slackStatusPath, defaultIsAlive } from "../src/status.mjs";
 
 const T0 = 1_700_000_000_000;
 const PID = 424242;
+const AUTO_DEFAULT = { webWindowMs: 1_800_000, nativeWebAt: 0, slackAt: 0, slackWindowMs: 300_000 };
 const SETTINGS = {
   team_id: "T_TEST",
   channel_id: "C_TEST",
@@ -120,14 +121,14 @@ test("connected:true only after hello; exact private format; refreshed every 10s
   assert.equal(t.read(), null, "no hello yet: nothing published");
   await connect(t);
   const s = t.read();
-  assert.deepEqual(s, { connected: true, updatedAt: T0, pid: PID });
+  assert.deepEqual(s, { connected: true, updatedAt: T0, pid: PID, auto: AUTO_DEFAULT });
   assert.equal(statSync(t.path).mode & 0o777, 0o600);
   assert.equal(statSync(join(t.dir, "state/rdd")).mode & 0o777, 0o700);
   const raw = readFileSync(t.path, "utf8");
   assert.ok(!raw.includes("xoxb") && !raw.includes("xapp") && !raw.includes("T_TEST"));
   await t.time.advance(10_000);
   await t.settle();
-  assert.deepEqual(t.read(), { connected: true, updatedAt: T0 + 10_000, pid: PID });
+  assert.deepEqual(t.read(), { connected: true, updatedAt: T0 + 10_000, pid: PID, auto: AUTO_DEFAULT });
   await t.stop();
 });
 

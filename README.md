@@ -126,17 +126,19 @@ Starting in 0.3.1, the desktop profile shows **Slack Not Connected** until the p
 verifies its configuration and receives Slack’s Socket Mode handshake. Enable adaptive
 delivery to use the controls. During a disconnect, new adaptive tool requests report the
 problem and pending notifications wait for the connection to return. The worker publishes
-only its connection flag, timestamp and process ID in a private `slack-status.json` beside
-the desktop activity file. It refreshes this status every ten seconds while connected.
+its connection flag, timestamp and process ID in a private `slack-status.json` beside
+the desktop activity file. Version 0.6.0 adds the activity windows and timestamps needed for
+the desktop countdown. The worker refreshes its status every ten seconds while connected.
 
 **Leaving** immediately sends new questions to Slack. The next check also releases pending questions after checking for answers. Leaving persists through Slack conversations, inactivity and restarts. Choose **Auto** or type or answer in the desktop dashboard to return. With the updated desktop, explicit web input also returns you to Auto during a temporary Slack disconnect.
 
-**Auto** uses these settings across all agents.
+**Auto** uses these settings across all agents. On a compatible desktop, **Auto 29:59** counts down from the latest dashboard input. At zero, **Leave (Auto)** means immediate Slack delivery, with unanswered items rechecked on the next poll. The next dashboard input resets the timer. A newer Slack message can also trigger immediate forwarding. The countdown itself never posts a message.
 
 | Situation | Slack delivery |
 | --- | --- |
 | No desktop tab online | Immediately |
-| Open but idle tab | After two minutes without a dashboard answer |
+| Open tab with no known input | After two minutes without a dashboard answer |
+| Web activity window expires on a desktop reporting `autoLeave: true` | Immediately, even if the tab stays open. Older desktops retain the previous weak presence policy. |
 | Recent explicit input in the dashboard | Quiet for 30 minutes. A choice that blocks work can still generate one reminder 30 minutes after it was raised. |
 | More recent message from an allowed Slack user | Immediately for five minutes after the last message in the configured channel, unless the user returns to the dashboard |
 

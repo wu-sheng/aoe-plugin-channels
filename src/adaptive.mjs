@@ -10,6 +10,7 @@
 // Policies:
 //   immediate  Leaving, offline, or Slack is the most recent explicit activity
 //   strong     online, dashboard activity within the window, newer than Slack
+//   immediate  also: desktop autoLeave:true and that window has expired
 //   wait       weak (online, no recent activity) or unknown: the v0.2 wait
 //
 // One non-overlapping poll loop runs only while the feature is enabled and
@@ -59,7 +60,11 @@ export async function readDesktopState(path, nowMs) {
   const updatedAt = Number(o.updatedAt);
   if (!Number.isFinite(updatedAt) || Math.abs(nowMs - updatedAt) > STALE_MS) return null;
   const webAt = Number(o.webAt);
-  return { mode: o.mode, online: o.online, webAt: Number.isFinite(webAt) && webAt > 0 ? webAt : 0 };
+  const desk = { mode: o.mode, online: o.online, webAt: Number.isFinite(webAt) && webAt > 0 ? webAt : 0 };
+  // Optional (desktop 0.6+): forward to Slack once the dashboard window expires.
+  // Only an explicit true is kept; the key is omitted otherwise (older behavior).
+  if (o.autoLeave === true) desk.autoLeave = true;
+  return desk;
 }
 
 /** Pure policy decision. */
@@ -68,6 +73,9 @@ export function classify({ desk, nativeWebAt = 0, slackAt = 0, now, webWindowMs,
   const webAt = Math.max(desk?.webAt || 0, nativeWebAt || 0);
   if (slackAt > 0 && now - slackAt < slackWindowMs && slackAt >= webAt) return "immediate";
   if (desk && webAt > 0 && now - webAt < webWindowMs) return "strong";
+  // Auto-leave countdown: the window since the last dashboard input expired.
+  // Without any dashboard timestamp the weak/unknown rules stay in force.
+  if (desk?.autoLeave === true && webAt > 0 && webWindowMs > 0 && now - webAt >= webWindowMs) return "immediate";
   return "wait";
 }
 
@@ -288,6 +296,26 @@ export class Adaptive {
       slackWindowMs: this.config.slackActivityWindowSeconds * 1000,
     });
     return { t, policy, sessions, native };
+  }
+
+  /**
+   * Inputs the desktop needs to run the same auto-leave countdown, for the
+   * Slack status file. null unless adaptive delivery is enabled; Slack
+   * activity is route-scoped (cleared on a route change by sync).
+   */
+  statusSnapshot() {
+    if (!this.active || !this.enabled()) return null;
+    const ms = (sec) => {
+      const n = Number(sec);
+      return Number.isInteger(n) && n > 0 ? n * 1000 : 0;
+    };
+    const at = (v) => (Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0);
+    return {
+      webWindowMs: ms(this.config.dashboardActivityWindowSeconds),
+      nativeWebAt: at(this.nativeWebAt),
+      slackAt: at(this.slackAt),
+      slackWindowMs: ms(this.config.slackActivityWindowSeconds),
+    };
   }
 
   /** Current policy, refreshed (used at ask time). */

@@ -1,7 +1,9 @@
 // Slack connection status for the Remote Dev Desktop. The worker publishes a
-// tiny JSON file, {connected, updatedAt, pid}, that the desktop reads to show
+// tiny JSON file, {connected, updatedAt, pid[, auto]}, that the desktop reads to show
 // whether Slack notifications are available. It never contains tokens, IDs or
-// any other Slack data.
+// any other Slack data. While connected with adaptive delivery enabled it
+// adds auto: {webWindowMs, nativeWebAt, slackAt, slackWindowMs} (epoch ms or
+// 0, window durations in ms) so the desktop can run the same countdown.
 //
 // connected:true is refreshed every REFRESH_MS while it holds, so the desktop
 // can expire it by timestamp (and check the pid) if this worker dies. Every
@@ -55,6 +57,7 @@ export class SlackStatus {
     refreshMs = REFRESH_MS,
     isAlive = defaultIsAlive,
     log = () => {},
+    auto = () => null,
   }) {
     this.path = path;
     this.now = now;
@@ -63,6 +66,7 @@ export class SlackStatus {
     this.refreshMs = refreshMs;
     this.isAlive = isAlive;
     this.log = log;
+    this.auto = auto; // snapshot provider, read at each connected write
     this.want = false; // desired state
     this.published = null; // last state this worker wrote (null: never)
     this.timer = null;
@@ -150,7 +154,12 @@ export class SlackStatus {
   }
 
   async #write(connected) {
-    const body = JSON.stringify({ connected, updatedAt: this.now(), pid: this.pid });
+    const doc = { connected, updatedAt: this.now(), pid: this.pid };
+    if (connected) {
+      const auto = this.#autoFields();
+      if (auto) doc.auto = auto;
+    }
+    const body = JSON.stringify(doc);
     // Unpredictable name, created exclusively: never follows or reuses an existing path.
     const tmp = `${this.path}.${this.pid}.${randomBytes(8).toString("hex")}.tmp`;
     try {
@@ -176,6 +185,25 @@ export class SlackStatus {
       }
       return false;
     }
+  }
+
+  /** {webWindowMs, nativeWebAt, slackAt, slackWindowMs}, all non-negative integers, or null. */
+  #autoFields() {
+    let a;
+    try {
+      a = this.auto();
+    } catch {
+      return null;
+    }
+    if (!a || typeof a !== "object") return null;
+    const int = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
+    const out = {
+      webWindowMs: int(a.webWindowMs),
+      nativeWebAt: int(a.nativeWebAt),
+      slackAt: int(a.slackAt),
+      slackWindowMs: int(a.slackWindowMs),
+    };
+    return Object.values(out).some((v) => v === null) ? null : out;
   }
 
   async #ensureDir() {

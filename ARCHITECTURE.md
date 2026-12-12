@@ -64,4 +64,10 @@ The two JSON files live in `~/.local/state/remote-dev-desktop/`. The plugin read
 
 Archiving, trashing or deleting a session drops its links. Snoozed sessions are hidden from the picker. If a link is missing, open a new thread. No thread is reassigned to a different session. Delivery is best effort. A network failure after a Slack write may leave the outcome unknown, so check the thread before repeating a request.
 
+## Automatic Slack forwarding
+
+The desktop sets `autoLeave: true` in `channels.json` to enable the transition. With a fresh online report and prior input, the [adaptive delivery policy](src/adaptive.mjs) counts from the later of the desktop input and AoE dashboard prompt. Once the configured web window expires, the next poll rechecks held questions and pending native requests for answers. Already answered items stay quiet. New questions are immediately eligible for Slack until fresh web input. The stored mode remains Auto. Older desktops and missing input history retain the existing wait rules.
+
+While connected, the [status writer](src/status.mjs) can include `auto` with `webWindowMs`, `slackWindowMs`, `nativeWebAt` and `slackAt`. The desktop combines these with its own activity to render the countdown. A more recent Slack message inside the Slack window can make delivery immediate before the countdown expires. The worker makes each delivery decision independently of browser timers.
+
 See [setup and operation](README.md) and the [desktop architecture](https://github.com/wu-sheng/remote-dev-desktop/blob/main/docs/architecture.md#aoe-channels-optional).

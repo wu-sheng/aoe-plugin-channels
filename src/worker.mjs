@@ -51,7 +51,15 @@ export function startWorker({
   // Identity (team + both tokens) the running connection verified against.
   // Held only in memory for comparison; never logged.
   let verified = null;
-  const status = statusPath ? new SlackStatus({ path: statusPath, now, timers, log, ...statusOptions }) : null;
+  const status = statusPath ? new SlackStatus({
+        path: statusPath,
+        now,
+        timers,
+        log,
+        // Read at every connected write (and 10 s refresh); null when adaptive is off.
+        auto: () => adaptive?.statusSnapshot() ?? null,
+        ...statusOptions,
+      }) : null;
   let stopping = false;
   let dmReturn = null;
   // Sessions observed listing or calling our MCP tools in this worker, keyed by
