@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The worker needs the global WebSocket and fetch, stable in Node 22.
+        node-version: ["22.15", "22.x"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Report Node version
+        run: node --version
+      # No dependencies to install: the plugin and its tests are dependency-free.
+      - name: Syntax-check every module
+        run: find bin src connector.mjs -name '*.mjs' -print -exec node --check {} \;
+      - name: Run tests
+        run: npm test

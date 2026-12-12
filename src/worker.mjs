@@ -1,0 +1,213 @@
+// Worker assembly: wire the stdio JSON-RPC peer to the MCP-serve methods, the
+// lifecycle notifications, the correlation store, the core service and the
+// Slack adapter. Exported as a function so tests can drive it with injected
+// streams, env, fetch and WebSocket.
+
+import { Peer } from "./rpc.mjs";
+import { Host } from "./host.mjs";
+import { CorrelationStore, newQuestionId } from "./store.mjs";
+import { ChannelService } from "./core.mjs";
+import { SlackAdapter } from "./slack/adapter.mjs";
+import { loadConfig } from "./config.mjs";
+import { createConnector, NATIVE_AGENTS } from "../connector.mjs";
+
+// The MCP server name agents see; channel-agnostic on purpose.
+export const SERVER_NAME = "channels";
+
+export function startWorker({
+  input = process.stdin,
+  output = process.stdout,
+  env = process.env,
+  fetchImpl = fetch,
+  wsFactory,
+  now = Date.now,
+  loadCredentials,
+  log = (msg) => process.stderr.write(`[aoe-channels] ${msg}\n`),
+} = {}) {
+  const peer = new Peer({ input, output, log });
+  const host = new Host(peer);
+  const store = new CorrelationStore(host, now);
+
+  let adapter = null;
+  let service = null;
+  let started = false;
+  // Identity (team + both tokens) the running connection verified against.
+  // Held only in memory for comparison; never logged.
+  let verified = null;
+  const sameIdentity = (a, b) =>
+    !!a && !!b && a.teamId === b.teamId && a.botToken === b.botToken && a.appToken === b.appToken;
+
+  const reconcile = async () => {
+    const cfg = await loadConfig(host, { env, loadCredentials, log });
+    if (!adapter) {
+      adapter = new SlackAdapter({
+        botToken: cfg.botToken,
+        appToken: cfg.appToken,
+        teamId: cfg.teamId,
+        channelId: cfg.channelId,
+        allowedUserIds: cfg.allowedUserIds,
+        fetchImpl,
+        wsFactory,
+        log,
+      });
+      service = new ChannelService({
+        host,
+        store,
+        channel: adapter,
+        config: { questionTtlMinutes: cfg.questionTtlMinutes, maxActiveQuestions: cfg.maxActiveQuestions },
+        log,
+        newId: newQuestionId,
+      });
+    } else {
+      // Routing can change without a restart; tokens come from the credentials
+      // file. If the team or either token changed, drop the old connection (and
+      // its auth verification) before swapping credentials in, so nothing is
+      // ever posted with unverified credentials.
+      if (started && !sameIdentity(verified, cfg)) {
+        adapter.stop();
+        started = false;
+        verified = null;
+      }
+      adapter.botToken = cfg.botToken;
+      adapter.appToken = cfg.appToken;
+      adapter.teamId = cfg.teamId;
+      adapter.channelId = cfg.channelId;
+      adapter.allowedUsers = new Set(cfg.allowedUserIds);
+      service.config.questionTtlMinutes = cfg.questionTtlMinutes;
+      service.config.maxActiveQuestions = cfg.maxActiveQuestions;
+    }
+    // Reconcile the connection with the resolved configuration. Re-verify (and
+    // reconnect) when the workspace or tokens change, so posting is only ever
+    // allowed against confirmed credentials.
+    const want = adapter.isConfigured();
+    if (want && !started) {
+      const identity = { teamId: cfg.teamId, botToken: cfg.botToken, appToken: cfg.appToken };
+      started = (await adapter.start()) || false;
+      verified = started ? identity : null;
+    } else if (!want && started) {
+      adapter.stop();
+      started = false;
+      verified = null;
+    }
+  };
+
+  // Serialize reloads: each applyConfig waits for the previous one to settle,
+  // so concurrent settings changes cannot interleave stop/start or credentials.
+  let chain = Promise.resolve();
+  const applyConfig = () => {
+    const run = chain.then(reconcile);
+    chain = run.catch(() => {});
+    return run;
+  };
+
+  const ready = applyConfig().catch((err) => {
+    log(`startup failed: ${err}`);
+  });
+
+  // Shared MCP dispatch: the same code path answers the native mcp.serve
+  // requests (Claude) and the stdio connector (every other structured agent).
+  const dispatchMcp = async (method, params) => {
+    await ready;
+    if (!service) {
+      return method === "mcp.tools.list"
+        ? { tools: [] }
+        : { content: [{ type: "text", text: "Worker not ready." }], isError: true };
+    }
+    if (method === "mcp.tools.list") return service.listTools();
+    if (method === "mcp.tools.call") {
+      return service.callTool({
+        sessionId: params.session_id ?? null,
+        name: params.name,
+        args: params.arguments,
+      });
+    }
+    throw new Error(`unknown mcp method ${method}`);
+  };
+
+  // The connector injects a stdio MCP server for non-Claude agents via the
+  // mcp.rewrite hook. It never takes a session id from the peer or arguments;
+  // session_id comes from the host's rewrite request that bound the socket.
+  const connector = createConnector({ dispatch: dispatchMcp, server: SERVER_NAME });
+
+  // ---- MCP serve: offer our server and its tools to Claude sessions. ----
+  // Non-Claude agents are served by the connector (mcp.rewrite) instead, so we
+  // do NOT offer the server to them here: that would make AoE mint and then
+  // drop a credential and raise a per-launch "skipped" notification.
+
+  peer.onRequest("mcp.session.servers", async (params) => {
+    await ready;
+    if (!adapter?.isConfigured()) return [];
+    const agent = String(params?.agent ?? "").toLowerCase();
+    if (!NATIVE_AGENTS.has(agent)) return [];
+    return [{ name: SERVER_NAME, prefix: true }];
+  });
+
+  peer.onRequest("mcp.servers.list", async () => {
+    await ready;
+    if (!adapter?.isConfigured()) return [];
+    return [{ name: SERVER_NAME, prefix: true }];
+  });
+
+  peer.onRequest("mcp.tools.list", async () => {
+    await ready;
+    return service ? service.listTools() : { tools: [] };
+  });
+
+  peer.onRequest("mcp.tools.call", async (params) => {
+    await ready;
+    return dispatchMcp("mcp.tools.call", params);
+  });
+
+  // mcp.rewrite: inject the stdio connector for non-Claude host launches.
+  peer.onRequest("mcp.rewrite", async (params) => {
+    await ready;
+    if (!adapter?.isConfigured()) return {};
+    return connector.rewrite(params);
+  });
+
+  // mcp.cancel: our calls complete quickly, so nothing to abort.
+  peer.onNotification("mcp.cancel", () => {});
+
+  // ---- Lifecycle: drop correlations and sockets for sessions that go away. ----
+
+  peer.onNotification("session.lifecycle.changed", async (params) => {
+    await ready;
+    if (service) await service.onLifecycle(params);
+    const kind = params?.kind;
+    if (params?.session_id && (kind === "deleted" || kind === "trashed" || kind === "archived")) {
+      connector.revoke(params.session_id);
+    }
+  });
+  peer.onNotification("session.status.changed", () => {});
+
+  // ---- Settings changes: re-resolve routing and reconcile the connection. ----
+
+  peer.onNotification("plugin.settings.changed", async () => {
+    await ready;
+    await applyConfig().catch((err) => log(`settings reload failed: ${err}`));
+  });
+
+  // Plain command invocations have no action for us; ignore them.
+  peer.onNotification("plugin.command.invoke", () => {});
+
+  const shutdown = async () => {
+    adapter?.stop();
+    try {
+      await connector.close();
+    } catch {
+      /* best effort */
+    }
+  };
+  input.on?.("close", shutdown);
+
+  return {
+    peer,
+    host,
+    store,
+    ready,
+    getService: () => service,
+    getAdapter: () => adapter,
+    getConnector: () => connector,
+    shutdown,
+  };
+}

@@ -1,0 +1,81 @@
+id = "ws.remotedev.aoe.channels"
+name = "AoE Channels"
+version = "0.1.0"
+api_version = 26
+aoe_version = ">=1.28.0, <2.0.0"
+description = "Ask a human in Slack from inside an AoE session, and route their reply back to that exact session. Explicit MCP ask/reply tools, no transcript access."
+
+# runtime.worker: run the worker at all.
+# mcp.serve:      offer the ask/reply MCP tools to Claude-family sessions.
+# mcp.rewrite:    inject a stdio MCP server (connector.mjs) for every other
+#                 structured agent, which AoE's mcp.serve path does not reach.
+# net:            reach the Slack web API and Socket Mode gateway.
+# session.message: deliver a human's reply into the originating session.
+# session.read:   receive session lifecycle events so correlations for a
+#                 trashed/archived/deleted session are dropped.
+capabilities = [
+    "runtime.worker",
+    "mcp.serve",
+    "mcp.rewrite",
+    "net",
+    "session.message",
+    "session.read",
+]
+
+# Store both Slack tokens in the private slack.json file described in README.md.
+# The settings below contain routing IDs and limits.
+
+[[settings]]
+key = "team_id"
+label = "Slack team (workspace) ID"
+description = "The workspace the bot belongs to, e.g. T0123ABCD. Replies from any other workspace are ignored."
+type = "string"
+default = ""
+
+[[settings]]
+key = "channel_id"
+label = "Slack channel ID"
+description = "The single channel questions are posted to, e.g. C0123ABCD. Only replies in this channel are routed back."
+type = "string"
+default = ""
+
+[[settings]]
+key = "allowed_user_ids"
+label = "Allowed Slack user IDs"
+description = "Only thread replies from these user IDs (e.g. U0123ABCD) are delivered to a session. Empty means nobody is allowed (fail closed)."
+type = "string_list"
+
+[[settings]]
+key = "question_ttl_minutes"
+label = "Question lifetime (minutes)"
+description = "How long a posted question stays correlated to its session. A reply after this is ignored."
+type = "integer"
+default = 1440
+min = 1
+max = 43200
+
+[[settings]]
+key = "max_active_questions"
+label = "Maximum tracked questions"
+description = "Upper bound on correlations kept in durable storage; the oldest are evicted past this."
+type = "integer"
+default = 200
+min = 1
+max = 2000
+
+[runtime]
+kind = "command"
+# Plugin-relative, executable, shebang `#!/usr/bin/env node`. With no build
+# step and system = false the host provisions/pins Node 22 and puts it first on
+# PATH, so `env node` resolves it without a system Node install.
+command = ["bin/aoe-channels-worker.mjs"]
+
+# Non-Claude structured agents never receive mcp.serve servers, so the worker
+# answers the mcp.rewrite hook by injecting a stdio MCP server (connector.mjs)
+# that relays tool calls back over a private Unix socket. applies_to must be
+# "all": the default "sandbox" never fires for the host launches this targets.
+# The hook returns no change for Claude (native mcp.serve) and for sandboxes.
+[hooks.mcp_rewrite]
+applies_to = "all"
+timeout_ms = 5000
+order = 0

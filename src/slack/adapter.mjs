@@ -1,0 +1,201 @@
+// Slack channel adapter. Implements the Channel interface the core expects and
+// contains every Slack-specific concern: the web API (auth.test,
+// chat.postMessage), Socket Mode wiring, mrkdwn escaping, and the fail-closed
+// workspace / channel / user / bot-loop authorization of inbound events.
+//
+// Posting is gated on a verified auth: the adapter refuses to post until
+// auth.test has confirmed the bot token belongs to the configured workspace,
+// so a misconfigured or wrong-workspace token can never post anywhere.
+
+import { SocketMode } from "./socketmode.mjs";
+import { escapeMrkdwn } from "./escape.mjs";
+
+const DEFAULT_BASE = "https://slack.com/api";
+const API_TIMEOUT_MS = 10000;
+
+export class SlackAdapter {
+  /**
+   * @param {object} opts
+   * @param {string} opts.botToken  xoxb-... (secret, from the credentials file)
+   * @param {string} opts.appToken  xapp-... (secret, from the credentials file)
+   * @param {string} opts.teamId
+   * @param {string} opts.channelId
+   * @param {Iterable<string>} opts.allowedUserIds
+   * @param {typeof fetch} [opts.fetchImpl]
+   * @param {(url:string)=>WebSocket} [opts.wsFactory]
+   * @param {string} [opts.baseUrl]
+   * @param {(msg:string)=>void} [opts.log]
+   */
+  constructor({
+    botToken,
+    appToken,
+    teamId,
+    channelId,
+    allowedUserIds,
+    fetchImpl = fetch,
+    wsFactory,
+    baseUrl = DEFAULT_BASE,
+    log = () => {},
+  }) {
+    this.botToken = botToken || "";
+    this.appToken = appToken || "";
+    this.teamId = teamId || "";
+    this.channelId = channelId || "";
+    this.allowedUsers = new Set(allowedUserIds || []);
+    this.fetchImpl = fetchImpl;
+    this.baseUrl = baseUrl;
+    this.log = log;
+    this.wsFactory = wsFactory;
+
+    this.botUserId = null;
+    this.authVerified = false; // posting is refused until this is true.
+    this.replyHandler = () => {};
+    this.socket = null;
+  }
+
+  isConfigured() {
+    return Boolean(
+      this.botToken && this.appToken && this.teamId && this.channelId && this.allowedUsers.size > 0,
+    );
+  }
+
+  describe() {
+    return `the configured Slack channel (${this.channelId})`;
+  }
+
+  onHumanReply(cb) {
+    this.replyHandler = cb;
+  }
+
+  /**
+   * Verify the bot token belongs to the configured workspace, then open the
+   * Socket Mode connection. Fail closed: on any failure or workspace mismatch
+   * `authVerified` stays false and the adapter will not post.
+   */
+  async start() {
+    this.authVerified = false;
+    if (!this.isConfigured()) {
+      this.log(
+        "Slack not configured (need the credentials file tokens, team_id, channel_id and at least " +
+          "one allowed_user_id); not connecting.",
+      );
+      return false;
+    }
+    let auth;
+    try {
+      auth = await this.#api("auth.test", {});
+    } catch {
+      this.log("auth.test failed; not connecting and not posting");
+      return false;
+    }
+    if (!auth.team_id || auth.team_id !== this.teamId) {
+      this.log("auth.test workspace does not match configured team_id; refusing to start or post");
+      return false;
+    }
+    this.botUserId = auth.user_id || null;
+    this.authVerified = true;
+
+    this.socket = new SocketMode({
+      appToken: this.appToken,
+      fetchImpl: this.fetchImpl,
+      wsFactory: this.wsFactory,
+      baseUrl: this.baseUrl,
+      log: this.log,
+    });
+    this.socket.onEvent((payload) => this.#handleEvent(payload));
+    this.socket.start();
+    return true;
+  }
+
+  stop() {
+    this.authVerified = false;
+    this.socket?.stop();
+    this.socket = null;
+  }
+
+  #handleEvent(payload) {
+    // Fail closed on every check: wrong workspace, wrong channel, a bot/our own
+    // message, an edit/delete, a non-reply, or a user not on the allow-list.
+    if (!payload || payload.team_id !== this.teamId) return;
+    const event = payload.event;
+    if (!event || event.type !== "message") return;
+    if (event.channel !== this.channelId) return;
+    if (event.subtype) return; // bot_message, message_changed, message_deleted, ...
+    if (event.bot_id) return; // posted by a bot (including us): no loops.
+    if (!event.user || event.user === this.botUserId) return;
+    if (!event.thread_ts) return; // only replies inside a question thread.
+    if (!this.allowedUsers.has(event.user)) return; // allow-list, fail closed.
+
+    this.replyHandler({
+      threadRef: event.thread_ts,
+      userId: event.user,
+      text: typeof event.text === "string" ? event.text : "",
+      eventId: payload.event_id || `${event.channel}:${event.ts}`,
+      teamId: payload.team_id,
+      channelId: event.channel,
+    });
+  }
+
+  async postQuestion({ questionId, text, sessionLabel }) {
+    this.#requireVerified();
+    const body = this.#questionText(questionId, text, sessionLabel);
+    const res = await this.#api("chat.postMessage", {
+      channel: this.channelId,
+      text: body,
+      unfurl_links: false,
+      unfurl_media: false,
+    });
+    return { threadRef: res.ts };
+  }
+
+  async postReply({ channelId, threadRef, text }) {
+    this.#requireVerified();
+    const body = `*AoE Channels — agent follow-up*\n\n${escapeMrkdwn(text)}`;
+    await this.#api("chat.postMessage", {
+      channel: channelId || this.channelId,
+      thread_ts: threadRef,
+      text: body,
+      unfurl_links: false,
+      unfurl_media: false,
+    });
+  }
+
+  #requireVerified() {
+    if (!this.authVerified) {
+      throw new Error("Slack auth not verified; refusing to post");
+    }
+  }
+
+  #questionText(questionId, text, sessionLabel) {
+    const label = sessionLabel || {};
+    const title = escapeMrkdwn(label.title || "(untitled session)");
+    const tool = escapeMrkdwn(label.tool || "agent");
+    const shortId = escapeMrkdwn(label.shortId || "");
+    return (
+      ":speech_balloon: *AoE Channels — a question from an agent session*\n" +
+      `> *${title}*  ·  tool: \`${tool}\`  ·  session \`${shortId}\`\n` +
+      `> ref: \`${questionId}\`\n` +
+      "_Reply in this thread to answer. Only configured users are delivered to the session._\n\n" +
+      escapeMrkdwn(text)
+    );
+  }
+
+  async #api(method, body) {
+    const res = await this.fetchImpl(`${this.baseUrl}/${method}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.botToken}`,
+        "Content-Type": "application/json; charset=utf-8",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    });
+    const json = await res.json();
+    if (!json || !json.ok) {
+      // json.error is a Slack error code (e.g. channel_not_found), not a secret,
+      // but the caller logs only a generic failure and never this message.
+      throw new Error(`${method}: ${json ? json.error : "no response body"}`);
+    }
+    return json;
+  }
+}

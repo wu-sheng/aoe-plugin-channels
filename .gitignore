@@ -1,0 +1,6 @@
+# This plugin is dependency-free; nothing here is normally generated, but keep
+# the tree clean of the usual Node and build artifacts.
+node_modules/
+.aoe-build/
+*.log
+.DS_Store

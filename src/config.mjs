@@ -1,0 +1,111 @@
+// Resolve runtime configuration.
+//
+// Secrets (the two Slack tokens) come from a user-only credentials file OUTSIDE
+// the repository and outside AoE's config, so they are never committed, never
+// written to config.toml, and never exported into the daemon's environment
+// where every agent the daemon spawns would inherit them. The default path is
+//   $XDG_CONFIG_HOME/aoe-channels/slack.json   (else ~/.config/aoe-channels/slack.json)
+// overridable with AOE_CHANNELS_CREDENTIALS (a path, not a secret). The file
+// must be a regular file owned by this user with mode 0600; anything else is
+// refused (fail closed). Its contents are never logged.
+//
+// Non-secret routing (team, channel, allow-list, bounds) comes from plugin
+// settings via the config.get host RPC.
+
+import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const DEFAULTS = { questionTtlMinutes: 1440, maxActiveQuestions: 200 };
+const EMPTY_CREDENTIALS = { botToken: "", appToken: "" };
+
+function asString(v) {
+  return typeof v === "string" ? v.trim() : "";
+}
+
+function asInt(v, fallback) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+function asStringList(v) {
+  if (!Array.isArray(v)) return [];
+  return v.map((x) => (typeof x === "string" ? x.trim() : "")).filter(Boolean);
+}
+
+export function credentialsPath(env = process.env) {
+  const override = asString(env.AOE_CHANNELS_CREDENTIALS);
+  if (override) return override;
+  const base = asString(env.XDG_CONFIG_HOME) || join(homedir(), ".config");
+  return join(base, "aoe-channels", "slack.json");
+}
+
+/**
+ * Read `{ bot_token, app_token }` from the credentials file. Returns empty
+ * tokens (fail closed) for any problem: missing file, wrong owner, loose
+ * permissions, or malformed JSON. Never logs the path contents or token values.
+ */
+export function readCredentialsFile(path, { log = () => {} } = {}) {
+  let st;
+  try {
+    st = statSync(path);
+  } catch (err) {
+    // Not configured yet is normal; only note genuine errors, by code only.
+    if (err && err.code !== "ENOENT") log(`credentials file not readable (${err.code || "error"})`);
+    return EMPTY_CREDENTIALS;
+  }
+  if (!st.isFile()) {
+    log("credentials path is not a regular file; ignoring");
+    return EMPTY_CREDENTIALS;
+  }
+  if (process.getuid && st.uid !== process.getuid()) {
+    log("credentials file is not owned by this user; ignoring");
+    return EMPTY_CREDENTIALS;
+  }
+  if ((st.mode & 0o077) !== 0) {
+    log("credentials file must be mode 0600 (owner read/write only); ignoring");
+    return EMPTY_CREDENTIALS;
+  }
+  let obj;
+  try {
+    obj = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    log("credentials file is not valid JSON; ignoring"); // never log the contents
+    return EMPTY_CREDENTIALS;
+  }
+  if (!obj || typeof obj !== "object") return EMPTY_CREDENTIALS;
+  return {
+    botToken: asString(obj.bot_token),
+    appToken: asString(obj.app_token),
+  };
+}
+
+export async function loadConfig(host, { env = process.env, loadCredentials, log = () => {} } = {}) {
+  const reader = loadCredentials ?? (() => readCredentialsFile(credentialsPath(env), { log }));
+  const creds = reader() || EMPTY_CREDENTIALS;
+
+  const get = async (key) => {
+    try {
+      return (await host.configGet(key)).value;
+    } catch {
+      return null;
+    }
+  };
+  const [teamId, channelId, allowed, ttl, max] = await Promise.all([
+    get("team_id"),
+    get("channel_id"),
+    get("allowed_user_ids"),
+    get("question_ttl_minutes"),
+    get("max_active_questions"),
+  ]);
+
+  return {
+    botToken: asString(creds.botToken),
+    appToken: asString(creds.appToken),
+    teamId: asString(teamId),
+    channelId: asString(channelId),
+    allowedUserIds: asStringList(allowed),
+    questionTtlMinutes: asInt(ttl, DEFAULTS.questionTtlMinutes),
+    maxActiveQuestions: asInt(max, DEFAULTS.maxActiveQuestions),
+  };
+}

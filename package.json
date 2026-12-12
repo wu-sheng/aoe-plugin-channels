@@ -1,0 +1,14 @@
+{
+  "name": "aoe-plugin-channels",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AoE Channels: ask a human in Slack from inside an AoE session and route the reply back. Dependency-free Node worker.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1"
+  },
+  "license": "Apache-2.0"
+}
