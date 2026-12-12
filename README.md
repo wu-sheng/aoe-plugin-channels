@@ -10,9 +10,9 @@ After setup, start a new structured session and tell the agent:
 
 > Use the Channels ask tool to ask me which chart to show first. Wait for my Slack reply. Then confirm my choice in the same thread using the reply tool.
 
-The Slack message includes the AoE session title, agent, a short session ID, and a question ID. The bot has one Slack identity across sessions. Each question starts its own thread.
+The Slack message includes the AoE session title, agent, a short session ID, and a question ID. The bot has one Slack identity across sessions. Each question that reaches Slack starts its own thread.
 
-- **`ask`** posts the question, returns its ID, and tells the agent to end its turn while it waits.
+- **`ask`** returns a question ID and asks the agent to end its turn. It posts immediately unless you enable the [dashboard wait](#dashboard-first-wait).
 - **A human thread reply** from an allowed user goes to the session that asked. AoE can resume a stopped session or queue the reply while the agent works.
 - **`reply`** lets the originating session send a follow-up in the same thread. The agent must call this tool to send an answer back to Slack.
 
@@ -67,11 +67,31 @@ channel_id = "C0123ABCD"
 allowed_user_ids = ["U0123ABCD"]
 question_ttl_minutes = 1440
 max_active_questions = 200
+dashboard_wait_seconds = 0   # 0 = post to Slack immediately (v0.1 behavior)
 ```
 
 Restart the daemon after installation or a credential change. For a managed daemon, use `aoe serve --restart`. If a service manager runs AoE, restart that service. Launch or restart the agent sessions that should receive the tools.
 
 The worker requires both tokens, a workspace, a channel, and at least one allowed user. It verifies the bot's workspace with `auth.test` before posting. Check `aoe plugin logs ws.remotedev.aoe.channels` for the worker log path if setup fails.
+
+## Dashboard-first wait
+
+Set `dashboard_wait_seconds = 120` to give the user two minutes to answer on the website. The setting accepts 1 to 3600 seconds. The default of 0 posts immediately and skips the event database.
+
+1. When an agent calls `ask`, the worker saves the latest event sequence number for that session. The tool returns a question ID and tells the agent to show the question once in chat and end its turn.
+2. At the deadline, the worker checks for a later `UserPromptSent` event from the dashboard in that session. It excludes synthetic prompts and messages relayed from other sessions or plugins. Any qualifying message counts, even if it changes the subject. Opening a tab, reading, typing without sending, or answering in a different session leaves the timer running.
+3. If the user has yet to reply, the worker checks that the session and Slack destination are still valid and posts once. Thread replies and `reply` work as usual.
+
+The worker uses `node:sqlite` to open AoE 1.28's local `$XDG_CONFIG_HOME/agent-of-empires/acp_events.db` read-only. The default directory is `~/.config/agent-of-empires`. Bound queries return a sequence number or a boolean. The worker does not fetch message text or poll the database between the two checks. Node 22 may log an experimental SQLite warning.
+
+- Each session has at most one pending question. Repeating the same question keeps the ID and deadline. A different question replaces the previous one.
+- If the worker cannot read the database, store the question, or verify the session, it keeps Slack quiet and reports the problem to the agent when possible. Each question can contain up to 3,000 UTF-8 bytes.
+- Archiving, trashing or deleting the session cancels its pending question. A workspace or channel change cancels questions for the old destination. A question overdue by more than `question_ttl_minutes` expires. Changing the delay affects new questions.
+- A Slack request can succeed even if the response gets lost. The worker reports an unconfirmed post to the session and avoids automatic retries.
+
+### Stored state
+
+Held questions are stored in `plugin.storage` under the key `pending.v1`, separate from thread links in `state.v1`. Each record holds the question text, session ID, workspace and channel, deadline, baseline sequence number, and the post attempt count. The key is capped at 16,000 bytes and 32 records. Records survive worker restarts, and deadlines that passed while the worker was down fire when it starts again. Before posting, the worker marks the record. If the worker stops mid-post, the restarted worker does not post again, because it can't tell whether Slack received the post. It tells the session to ask again instead. A settings reload never re-arms or re-posts a held question.
 
 ## Agent support
 
@@ -95,7 +115,7 @@ Terminal-only sessions receive no tools. The connector requires a Unix host and 
 | `session.read` | Look up session names and tools and remove associations when a session is archived, trashed, or deleted |
 | `session.message` | Deliver replies. AoE grants access to any session, and the plugin restricts delivery to the session associated with the Slack thread. |
 
-Slack sends the app message events for public and private channels the bot has joined. The worker filters these events by workspace, channel, thread, and allowed user. It ignores bot messages, edits, deletes, and unrelated chatter. It requests no AoE transcript access. Anyone who can read the channel can see the questions, session labels, and follow-ups.
+Slack sends the app message events for public and private channels the bot has joined. The worker filters these events by workspace, channel, thread, and allowed user. It ignores bot messages, edits, deletes, and unrelated chatter. The optional dashboard wait reads local event metadata as described above. Anyone who can read the channel can see the questions, session labels, and follow-ups.
 
 **Treat allowed users as trusted operators.** Their replies enter the agent session as messages and can trigger work with that session's permissions. AoE plugins run under the daemon's OS account. Review the code before installing.
 

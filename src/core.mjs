@@ -15,6 +15,8 @@
 // the team+channel binding, durable dedup (only once an event correlates), and
 // the session-ownership scope checks below.
 
+import { PendingFullError, PENDING_MAX_QUESTION_BYTES } from "./store.mjs";
+
 const TOOL_ASK = "ask";
 const TOOL_REPLY = "reply";
 
@@ -40,29 +42,51 @@ export class ChannelService {
    * @param {import("./host.mjs").Host} opts.host
    * @param {import("./store.mjs").CorrelationStore} opts.store
    * @param {object} opts.channel adapter implementing the Channel interface
-   * @param {object} opts.config { questionTtlMinutes, maxActiveQuestions }
+   * @param {object} opts.config { questionTtlMinutes, maxActiveQuestions, dashboardWaitSeconds }
    * @param {(msg: string) => void} [opts.log]
    * @param {() => string} opts.newId question-id generator
+   * @param {import("./store.mjs").PendingStore} [opts.pending] dashboard-first state
+   * @param {import("./dashboard.mjs").DashboardEvents} [opts.dashboard] read-only event view
+   * @param {() => number} [opts.now]
+   * @param {{setTimeout: Function, clearTimeout: Function}} [opts.timers]
    */
-  constructor({ host, store, channel, config, log = () => {}, newId }) {
+  constructor({ host, store, channel, config, log = () => {}, newId, pending, dashboard, now = Date.now, timers }) {
     this.host = host;
     this.store = store;
     this.channel = channel;
     this.config = config;
     this.log = log;
     this.newId = newId;
+    this.pending = pending ?? null;
+    this.dashboard = dashboard ?? null;
+    this.now = now;
+    this.timers = timers ?? { setTimeout, clearTimeout };
+    this.deadlineTimers = new Map(); // questionId -> timer handle
     channel.onHumanReply((reply) => this.#onHumanReply(reply));
   }
 
+  #waitSeconds() {
+    const n = Number(this.config.dashboardWaitSeconds);
+    return this.pending && this.dashboard && Number.isInteger(n) && n > 0 ? n : 0;
+  }
+
   tools() {
+    const wait = this.#waitSeconds();
+    const askDescription =
+      wait > 0
+        ? "Ask the human a question and get their answer back in this session. " +
+          "Call this tool first; its result tells you what to show the user (the question, once) before you END YOUR TURN. " +
+          `The human may answer in the AoE dashboard; if they do not within ${wait} seconds, the same question ` +
+          "is posted to the configured team channel and a reply there is delivered to this session as a new message. " +
+          "Use this only when you genuinely need a human decision, approval, or information you cannot obtain yourself."
+        : "Ask a human a question in the configured team channel and get their answer back in this session. " +
+          "Asynchronous: it returns a question_id immediately and you should END YOUR TURN. " +
+          "When a human replies, their message is delivered to this session as a new message. " +
+          "Use this only when you genuinely need a human decision, approval, or information you cannot obtain yourself.";
     return [
       {
         name: TOOL_ASK,
-        description:
-          "Ask a human a question in the configured team channel and get their answer back in this session. " +
-          "Asynchronous: it returns a question_id immediately and you should END YOUR TURN. " +
-          "When a human replies, their message is delivered to this session as a new message. " +
-          "Use this only when you genuinely need a human decision, approval, or information you cannot obtain yourself.",
+        description: askDescription,
         inputSchema: {
           type: "object",
           properties: {
@@ -136,6 +160,10 @@ export class ChannelService {
     } catch {
       sessions = [];
     }
+    return this.#labelFrom(sessions, sessionId);
+  }
+
+  #labelFrom(sessions, sessionId) {
     const me = sessions.find((s) => s && s.id === sessionId);
     const title = (me?.title || "").trim() || "(untitled session)";
     const tool = (me?.tool || "").trim() || "agent";
@@ -147,8 +175,23 @@ export class ChannelService {
   async #ask(sessionId, args) {
     const question = typeof args.question === "string" ? args.question.trim() : "";
     if (!question) return textResult("`question` is required and must be a non-empty string.", true);
-
+    if (this.#waitSeconds() > 0) return this.#askDashboardFirst(sessionId, question);
     const questionId = this.newId();
+    await this.#postNow(sessionId, questionId, question);
+    return textResult(this.#postedText(questionId));
+  }
+
+  #postedText(questionId) {
+    return (
+      `Posted your question to ${this.channel.describe()} (question_id=${questionId}).\n\n` +
+      "This is asynchronous. END YOUR TURN now. When a human replies in that thread their " +
+      "message will be delivered to this session, and you can continue then.\n" +
+      `To send a follow-up into the same thread later, call \`reply\` with question_id=${questionId}.`
+    );
+  }
+
+  /** Post to the current route and record the correlation (v0.1 behavior). */
+  async #postNow(sessionId, questionId, question) {
     const sessionLabel = await this.#sessionLabel(sessionId);
     // Stamp the record with the route it was posted in, so a later config
     // change cannot route a reply into or out of this thread.
@@ -164,12 +207,374 @@ export class ChannelService {
       ttlMs: this.config.questionTtlMinutes * 60_000,
       maxQuestions: this.config.maxActiveQuestions,
     });
+  }
+
+  // ---- Dashboard-first wait ----
+  //
+  // Hold the question for dashboard_wait_seconds. At ask time record the
+  // session's highest ACP event seq (baseline). At the deadline run ONE query:
+  // a real dashboard prompt in this session after the baseline means the human
+  // answered there, so Slack is never notified. Otherwise post once, with the
+  // same question id, after rechecking route and session liveness. Unknown
+  // (database unreadable) never posts: the session is told instead.
+
+  async #askDashboardFirst(sessionId, question) {
+    const wait = this.#waitSeconds();
+    // Every failure below is an error for the agent: nothing is posted to
+    // Slack early, and an earlier pending ask of this session stays as it was.
+    const notSent =
+      "It was NOT sent to Slack, and any earlier pending question from this session is unchanged.";
+    if (Buffer.byteLength(question, "utf8") > PENDING_MAX_QUESTION_BYTES) {
+      return textResult(
+        `The question is too long to hold for the dashboard-first wait (limit ${PENDING_MAX_QUESTION_BYTES} bytes). ` +
+          `${notSent} Shorten it and call ask again.`,
+        true,
+      );
+    }
+    let decision;
+    try {
+      decision = await this.pending.transact(async (items) => {
+        const existing = Object.keys(items).find((id) => items[id]?.session_id === sessionId) ?? null;
+        if (existing) {
+          const rec = items[existing];
+          if (rec.posting_at) return { kind: "busy", id: existing };
+          // A retried call (same question while still pending) keeps its id and deadline.
+          if (rec.question === question) return { kind: "retry", id: existing };
+        }
+        const baseline = await this.dashboard.baseline(sessionId);
+        if (baseline === null) return { kind: "unavailable" }; // no change: the earlier ask survives
+        // One pending ask per session: the newer one replaces it. If the new
+        // state cannot be stored the transaction rolls back, restoring it.
+        if (existing) delete items[existing];
+        const id = this.newId();
+        const t = this.now();
+        items[id] = {
+          session_id: sessionId,
+          team_id: this.channel.teamId,
+          channel_id: this.channel.channelId,
+          question,
+          created_at: t,
+          deadline: t + wait * 1000,
+          baseline,
+          attempts: 0,
+        };
+        return { kind: "new", id, superseded: existing };
+      });
+    } catch (err) {
+      const full = err instanceof PendingFullError;
+      this.log(full ? "pending question budget exceeded" : "recording pending question failed");
+      return textResult(
+        (full
+          ? "Too many questions are already waiting for the dashboard-first wait, so this one could not be recorded. "
+          : "The question could not be recorded for the dashboard-first wait (plugin storage failed). ") +
+          `${notSent} Ask the user directly in your chat response instead, or call ask again later.`,
+        true,
+      );
+    }
+
+    if (decision.kind === "busy") {
+      return textResult(
+        `Your previous question ${decision.id} is being posted to Slack right now. ` +
+          "This question was not recorded or sent. Try again in a moment.",
+        true,
+      );
+    }
+    if (decision.kind === "unavailable") {
+      this.log("event database unreadable at ask; question not held");
+      return textResult(
+        "The local AoE event database is not readable, so the dashboard-first wait cannot tell whether the " +
+          `user answers in the dashboard. ${notSent} Ask the user directly in your chat response instead, ` +
+          "or call ask again later.",
+        true,
+      );
+    }
+
+    const id = decision.id;
+    const superseded = decision.superseded ?? null;
+    if (superseded) this.#clearTimer(superseded);
+    this.#schedule(id);
+    const lead = superseded
+      ? `Your earlier question ${superseded} was withdrawn before reaching Slack; this one replaces it.\n`
+      : "";
     return textResult(
-      `Posted your question to ${this.channel.describe()} (question_id=${questionId}).\n\n` +
-        "This is asynchronous. END YOUR TURN now. When a human replies in that thread their " +
-        "message will be delivered to this session, and you can continue then.\n" +
-        `To send a follow-up into the same thread later, call \`reply\` with question_id=${questionId}.`,
+      lead +
+        `Question recorded (question_id=${id}). It has NOT been sent to Slack yet.\n\n` +
+        "Now show the user this exact question once in your normal visible chat response " +
+        "(skip this if you already wrote it in this turn; never repeat it):\n\n" +
+        `${question}\n\n` +
+        "Then END YOUR TURN and wait. If the user answers in the AoE dashboard within " +
+        `${wait} seconds, Slack is never notified. Otherwise this same question is posted once to ` +
+        `${this.channel.describe()} with question_id=${id}, and a reply in that thread arrives here as a new message. ` +
+        `Once it is in Slack you can call \`reply\` with question_id=${id}.`,
     );
+  }
+
+  #schedule(id, atMs) {
+    if (this.deadlineTimers.has(id)) return; // never double-arm (retries, reloads, restarts)
+    const rec = this.pending?.items[id];
+    const when = atMs ?? rec?.deadline ?? this.now();
+    const ms = Math.max(0, Math.min(when - this.now(), 2 ** 31 - 1));
+    const handle = this.timers.setTimeout(() => {
+      this.deadlineTimers.delete(id);
+      this.#onDeadline(id).catch(() => this.log("dashboard deadline handling failed"));
+    }, ms);
+    handle?.unref?.();
+    this.deadlineTimers.set(id, handle);
+  }
+
+  #clearTimer(id) {
+    const h = this.deadlineTimers.get(id);
+    if (h !== undefined) this.timers.clearTimeout(h);
+    this.deadlineTimers.delete(id);
+  }
+
+  async #notice(sessionId, text) {
+    try {
+      await this.host.sessionMessageSend(sessionId, `[AoE Channels] ${text}`);
+    } catch {
+      this.log("notice delivery failed");
+    }
+  }
+
+  async #onDeadline(id) {
+    const ttlMs = this.config.questionTtlMinutes * 60_000;
+    const decision = await this.pending.transact(async (items) => {
+      const rec = items[id];
+      if (!rec || rec.posting_at) return { kind: "none" };
+      if (rec.team_id !== this.channel.teamId || rec.channel_id !== this.channel.channelId) {
+        delete items[id];
+        return { kind: "route", rec };
+      }
+      if (this.now() > rec.deadline + ttlMs) {
+        delete items[id];
+        return { kind: "expired", rec };
+      }
+      const seen = await this.dashboard.sawDashboardPrompt(rec.session_id, rec.baseline);
+      if (seen === true) {
+        delete items[id];
+        return { kind: "suppressed" };
+      }
+      if (seen !== false) {
+        // Unknown: the human may have answered in the dashboard. Never post blind.
+        delete items[id];
+        return { kind: "unverified", rec };
+      }
+      rec.posting_at = this.now();
+      rec.attempts = (Number(rec.attempts) || 0) + 1;
+      return { kind: "post", rec: { ...rec } };
+    });
+
+    if (decision.kind === "route") {
+      await this.#notice(
+        decision.rec.session_id,
+        `Question ${id} was not posted to Slack because the plugin's Slack route changed. Ask again if you still need an answer.`,
+      );
+      return;
+    }
+    if (decision.kind === "expired") {
+      await this.#notice(decision.rec.session_id, `Question ${id} expired before it could be posted to Slack. Ask again if you still need an answer.`);
+      return;
+    }
+    if (decision.kind === "unverified") {
+      this.log("event database unreadable at deadline; question not posted");
+      await this.#notice(
+        decision.rec.session_id,
+        `Question ${id} was not posted to Slack because the local AoE event database could not be read to check ` +
+          "whether the user already answered in the dashboard. If they have not answered, ask them in your chat " +
+          "response, or call ask again.",
+      );
+      return;
+    }
+    if (decision.kind !== "post") return;
+    await this.#postPending(id, decision.rec);
+  }
+
+  /** A session from sessions.list that is not archived, trashed or deleted. */
+  static #isLive(s) {
+    if (!s || typeof s !== "object") return false;
+    for (const k of ["archived", "trashed", "deleted"]) {
+      if (s[k] === true || s[`is_${k}`] === true || s[`${k}_at`]) return false;
+    }
+    const status = String(s.status ?? s.state ?? "").toLowerCase();
+    return !["archived", "trashed", "deleted"].includes(status);
+  }
+
+  async #postPending(id, rec) {
+    const sessionId = rec.session_id;
+    let sessions = null;
+    try {
+      sessions = await this.host.sessionsList();
+    } catch {
+      sessions = null;
+    }
+    // Things may have changed while sessions.list was in flight (lifecycle
+    // event, route change, restart). Recheck everything, then post with no
+    // await in between.
+    let verdict;
+    try {
+      verdict = await this.pending.transact((items) => {
+        const cur = items[id];
+        if (!cur || cur.posting_at !== rec.posting_at || cur.session_id !== sessionId) return "gone";
+        let why = "ok";
+        if (!this.channel.isConfigured() || cur.team_id !== this.channel.teamId || cur.channel_id !== this.channel.channelId) {
+          why = "route";
+        } else if (!sessions) {
+          why = "unverified";
+        } else if (!ChannelService.#isLive(sessions.find((s) => s && s.id === sessionId))) {
+          why = "session_gone";
+        }
+        if (why !== "ok") delete items[id];
+        return why;
+      });
+    } catch {
+      verdict = "error";
+    }
+    if (verdict === "gone") return; // cancelled meanwhile (lifecycle, replaced)
+    if (verdict === "session_gone") {
+      // Archived, trashed or deleted (possibly while the worker was down).
+      // Do not message it: that could revive an archived session.
+      this.log("held question dropped: session no longer live");
+      return;
+    }
+    if (verdict === "route") {
+      await this.#notice(
+        sessionId,
+        `Question ${id} was not posted to Slack because the plugin's Slack route changed. Ask again if you still need an answer.`,
+      );
+      return;
+    }
+    if (verdict === "unverified" || verdict === "error") {
+      if (verdict === "error") await this.pending.transact((items) => void delete items[id]).catch(() => {});
+      this.log(`held question not posted (${verdict})`);
+      await this.#notice(
+        sessionId,
+        `Question ${id} was not posted to Slack because AoE Channels could not verify this session. ` +
+          "If the user has not answered, ask them in your chat response, or call ask again.",
+      );
+      return;
+    }
+
+    let threadRef;
+    try {
+      ({ threadRef } = await this.channel.postQuestion({
+        sessionId,
+        questionId: id,
+        text: rec.question,
+        sessionLabel: this.#labelFrom(sessions, sessionId),
+      }));
+    } catch {
+      // A network failure may still have posted. Never retry (no ambiguous
+      // duplicates); drop the hold and tell the session once.
+      this.log("posting held question failed; not retried");
+      await this.pending.transact((items) => void delete items[id]).catch(() => {});
+      await this.#notice(
+        sessionId,
+        `Question ${id} could not be confirmed as posted to Slack and will not be retried, so it may or may not ` +
+          "be in the channel. Replies to it will not reach this session. Ask again if you still need an answer.",
+      );
+      return;
+    }
+    let stored = true;
+    try {
+      await this.store.addQuestion({
+        questionId: id,
+        sessionId,
+        teamId: rec.team_id,
+        channelId: rec.channel_id,
+        threadRef,
+        ttlMs: this.config.questionTtlMinutes * 60_000,
+        maxQuestions: this.config.maxActiveQuestions,
+      });
+    } catch {
+      stored = false;
+      this.log("question posted but its correlation could not be stored");
+    }
+    await this.pending.transact((items) => void delete items[id]).catch(() => this.log("clearing held question failed"));
+    if (!stored) {
+      await this.#notice(
+        sessionId,
+        `Question ${id} was posted to Slack, but replies to it cannot be routed back to this session. ` +
+          "Do not ask it again; ask the user in your chat response if you need the answer here.",
+      );
+    }
+  }
+
+  /** False only when sessions.list shows the session is gone (a message could revive it). */
+  async #mayNotify(sessionId) {
+    try {
+      const sessions = await this.host.sessionsList();
+      return ChannelService.#isLive(sessions.find((s) => s && s.id === sessionId));
+    } catch {
+      return true;
+    }
+  }
+
+  /** After a (re)start: re-arm held questions; settle any interrupted post. */
+  async resumePending() {
+    if (!this.pending) return;
+    const ids = await this.pending.transact((items) => Object.keys(items));
+    for (const id of ids) {
+      const rec = this.pending.items[id];
+      if (!rec) continue;
+      if (!rec.posting_at) {
+        this.#schedule(id);
+        continue;
+      }
+      // A post was in flight when the worker stopped. If the correlation exists
+      // it completed; otherwise we cannot know, so do not post again (at most once).
+      const done = await this.store.getQuestion(id).catch(() => null);
+      await this.pending.transact((items) => void delete items[id]);
+      if (!done && (await this.#mayNotify(rec.session_id))) {
+        await this.#notice(
+          rec.session_id,
+          `Question ${id} may not have reached Slack because the plugin restarted while posting it. Ask again if you still need an answer.`,
+        );
+      }
+    }
+  }
+
+  /** Settings changed: held questions bound to an old route are cancelled. */
+  async onRouteChanged() {
+    if (!this.pending) return;
+    const team = this.channel.teamId;
+    const channel = this.channel.channelId;
+    const dropped = await this.pending.transact((items) => {
+      const out = [];
+      for (const [id, rec] of Object.entries(items)) {
+        if (rec.posting_at) continue;
+        if (rec.team_id !== team || rec.channel_id !== channel) {
+          delete items[id];
+          out.push([id, rec.session_id]);
+        }
+      }
+      return out;
+    });
+    for (const [id, sessionId] of dropped) {
+      this.#clearTimer(id);
+      await this.#notice(
+        sessionId,
+        `Question ${id} was not posted to Slack because the plugin's Slack route changed. Ask again if you still need an answer.`,
+      );
+    }
+  }
+
+  async #dropPendingForSession(sessionId) {
+    if (!this.pending) return;
+    const ids = await this.pending.transact((items) => {
+      const out = [];
+      for (const [id, rec] of Object.entries(items)) {
+        if (rec.session_id === sessionId) {
+          delete items[id];
+          out.push(id);
+        }
+      }
+      return out;
+    });
+    for (const id of ids) this.#clearTimer(id);
+  }
+
+  stopTimers() {
+    for (const id of [...this.deadlineTimers.keys()]) this.#clearTimer(id);
   }
 
   async #reply(sessionId, args) {
@@ -179,6 +584,15 @@ export class ChannelService {
     if (!message) return textResult("`message` is required and must be non-empty.", true);
 
     const rec = await this.store.getQuestion(questionId);
+    if (!rec && this.pending) {
+      const held = await this.pending.transact((items) => items[questionId]?.session_id ?? null);
+      if (held === sessionId) {
+        return textResult(
+          `Question ${questionId} has not been posted to Slack yet (dashboard-first wait), so it has no thread to reply in.`,
+          true,
+        );
+      }
+    }
     if (!rec) {
       return textResult(`No live question ${questionId}. It may have expired or never existed.`, true);
     }
@@ -224,6 +638,7 @@ export class ChannelService {
         if (kind === "session_not_found" || kind === "session_archived" || kind === "session_trashed") {
           // The target session is gone: drop its correlations so we stop trying.
           await this.store.dropSession(rec.session_id);
+          await this.#dropPendingForSession(rec.session_id);
         }
         this.log(`deliver to session failed (${kind ?? "error"})`);
       }
@@ -239,6 +654,7 @@ export class ChannelService {
     if (!sessionId) return;
     if (kind === "deleted" || kind === "trashed" || kind === "archived") {
       await this.store.dropSession(sessionId);
+      await this.#dropPendingForSession(sessionId);
     }
   }
 }

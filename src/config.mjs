@@ -16,7 +16,8 @@ import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const DEFAULTS = { questionTtlMinutes: 1440, maxActiveQuestions: 200 };
+const DEFAULTS = { questionTtlMinutes: 1440, maxActiveQuestions: 200, dashboardWaitSeconds: 0 };
+const MAX_DASHBOARD_WAIT_SECONDS = 3600;
 const EMPTY_CREDENTIALS = { botToken: "", appToken: "" };
 
 function asString(v) {
@@ -26,6 +27,13 @@ function asString(v) {
 function asInt(v, fallback) {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+/** 0 (off) unless a whole number of seconds in 1..3600 is given. */
+function asWaitSeconds(v) {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n <= 0) return DEFAULTS.dashboardWaitSeconds;
+  return Math.min(n, MAX_DASHBOARD_WAIT_SECONDS);
 }
 
 function asStringList(v) {
@@ -91,12 +99,13 @@ export async function loadConfig(host, { env = process.env, loadCredentials, log
       return null;
     }
   };
-  const [teamId, channelId, allowed, ttl, max] = await Promise.all([
+  const [teamId, channelId, allowed, ttl, max, wait] = await Promise.all([
     get("team_id"),
     get("channel_id"),
     get("allowed_user_ids"),
     get("question_ttl_minutes"),
     get("max_active_questions"),
+    get("dashboard_wait_seconds"),
   ]);
 
   return {
@@ -107,5 +116,6 @@ export async function loadConfig(host, { env = process.env, loadCredentials, log
     allowedUserIds: asStringList(allowed),
     questionTtlMinutes: asInt(ttl, DEFAULTS.questionTtlMinutes),
     maxActiveQuestions: asInt(max, DEFAULTS.maxActiveQuestions),
+    dashboardWaitSeconds: asWaitSeconds(wait),
   };
 }

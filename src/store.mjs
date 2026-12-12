@@ -227,3 +227,74 @@ export class CorrelationStore {
     return this.#withLock(async () => Object.keys(this.state.questions).length);
   }
 }
+
+// ---- Dashboard-first pending asks ----
+//
+// Questions held back from Slack while the dashboard wait runs. Kept under a
+// separate key with a small budget so they can never crowd out correlations.
+// One record per session at most (enforced by the caller under this lock).
+// Record: { session_id, team_id, channel_id, question, created_at, deadline,
+//           baseline, attempts, posting_at? }
+
+const PENDING_KEY = "pending.v1";
+export const PENDING_MAX_BYTES = 16000;
+export const PENDING_MAX_ENTRIES = 32;
+export const PENDING_MAX_QUESTION_BYTES = 3000;
+
+export class PendingFullError extends Error {}
+
+export class PendingStore {
+  /** @param {import("./host.mjs").Host} host */
+  constructor(host) {
+    this.host = host;
+    this.items = {};
+    this.loaded = false;
+    this.tail = Promise.resolve();
+  }
+
+  /**
+   * Run `fn(items)` exclusively. If it changed the records they are persisted;
+   * over-budget changes or a failed write are rolled back and rethrown
+   * (PendingFullError for the budget), so memory never diverges from storage.
+   */
+  transact(fn) {
+    const run = async () => {
+      if (!this.loaded) {
+        const stored = await this.host.storageGet(PENDING_KEY);
+        this.items = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+        this.loaded = true;
+      }
+      const before = JSON.stringify(this.items);
+      let result;
+      try {
+        result = await fn(this.items);
+      } catch (err) {
+        this.items = JSON.parse(before);
+        throw err;
+      }
+      const after = JSON.stringify(this.items);
+      if (after !== before) {
+        if (
+          Buffer.byteLength(after, "utf8") > PENDING_MAX_BYTES ||
+          Object.keys(this.items).length > PENDING_MAX_ENTRIES
+        ) {
+          this.items = JSON.parse(before);
+          throw new PendingFullError("pending budget exceeded");
+        }
+        try {
+          await this.host.storageSet(PENDING_KEY, this.items);
+        } catch (err) {
+          this.items = JSON.parse(before);
+          throw err;
+        }
+      }
+      return result;
+    };
+    const next = this.tail.then(run, run);
+    this.tail = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
+}

@@ -51,6 +51,9 @@ export function makeHarness({
   authTeam, // team_id auth.test reports (defaults to settings.team_id)
   authOk = true,
   now,
+  env = {},
+  timers,
+  storage: sharedStorage, // pass a Map to simulate a worker restart over the same storage
 } = {}) {
   const hostToWorker = new PassThrough();
   const workerToHost = new PassThrough();
@@ -58,7 +61,7 @@ export function makeHarness({
   // Mutable so tests can reconfigure routing and the session list at runtime.
   const state = { settings: { ...settings }, sessions: [...sessions], authTeam, authOk };
 
-  const storage = new Map();
+  const storage = sharedStorage ?? new Map();
   const messages = []; // { session_id, message }
   const posted = []; // Slack chat.postMessage bodies
   const sockets = []; // FakeWebSocket instances created
@@ -93,7 +96,8 @@ export function makeHarness({
   const worker = startWorker({
     input: hostToWorker,
     output: workerToHost,
-    env: {},
+    env,
+    timers,
     fetchImpl,
     wsFactory,
     now,
@@ -111,7 +115,7 @@ export function makeHarness({
   host.onRequest("sessions.list", () => ({ sessions: state.sessions }));
   host.onRequest("plugin.storage.get", ({ key }) => ({ value: storage.has(key) ? storage.get(key) : null }));
   host.onRequest("plugin.storage.set", ({ key, value }) => {
-    storage.set(key, value);
+    storage.set(key, JSON.parse(JSON.stringify(value))); // like the real host: no shared references
     return {};
   });
   host.onRequest("plugin.storage.remove", ({ key }) => ({ removed: storage.delete(key) }));

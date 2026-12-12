@@ -5,7 +5,8 @@
 
 import { Peer } from "./rpc.mjs";
 import { Host } from "./host.mjs";
-import { CorrelationStore, newQuestionId } from "./store.mjs";
+import { CorrelationStore, PendingStore, newQuestionId } from "./store.mjs";
+import { DashboardEvents, eventsDbPath } from "./dashboard.mjs";
 import { ChannelService } from "./core.mjs";
 import { SlackAdapter } from "./slack/adapter.mjs";
 import { loadConfig } from "./config.mjs";
@@ -21,12 +22,16 @@ export function startWorker({
   fetchImpl = fetch,
   wsFactory,
   now = Date.now,
+  timers = { setTimeout, clearTimeout },
+  DatabaseSync, // test hook; node:sqlite is loaded lazily otherwise
   loadCredentials,
   log = (msg) => process.stderr.write(`[aoe-channels] ${msg}\n`),
 } = {}) {
   const peer = new Peer({ input, output, log });
   const host = new Host(peer);
   const store = new CorrelationStore(host, now);
+  const pending = new PendingStore(host);
+  const dashboard = new DashboardEvents({ path: eventsDbPath(env), DatabaseSync });
 
   let adapter = null;
   let service = null;
@@ -54,9 +59,17 @@ export function startWorker({
         host,
         store,
         channel: adapter,
-        config: { questionTtlMinutes: cfg.questionTtlMinutes, maxActiveQuestions: cfg.maxActiveQuestions },
+        config: {
+          questionTtlMinutes: cfg.questionTtlMinutes,
+          maxActiveQuestions: cfg.maxActiveQuestions,
+          dashboardWaitSeconds: cfg.dashboardWaitSeconds,
+        },
         log,
         newId: newQuestionId,
+        pending,
+        dashboard,
+        now,
+        timers,
       });
     } else {
       // Routing can change without a restart; tokens come from the credentials
@@ -75,6 +88,7 @@ export function startWorker({
       adapter.allowedUsers = new Set(cfg.allowedUserIds);
       service.config.questionTtlMinutes = cfg.questionTtlMinutes;
       service.config.maxActiveQuestions = cfg.maxActiveQuestions;
+      service.config.dashboardWaitSeconds = cfg.dashboardWaitSeconds;
     }
     // Reconcile the connection with the resolved configuration. Re-verify (and
     // reconnect) when the workspace or tokens change, so posting is only ever
@@ -103,6 +117,9 @@ export function startWorker({
   const ready = applyConfig().catch((err) => {
     log(`startup failed: ${err}`);
   });
+  // Re-arm dashboard-first holds persisted by a previous run (once, after the
+  // first config load so the route and Slack verification are known).
+  const resumed = ready.then(() => service?.resumePending()).catch(() => log("resuming held questions failed"));
 
   // Shared MCP dispatch: the same code path answers the native mcp.serve
   // requests (Claude) and the stdio connector (every other structured agent).
@@ -185,12 +202,15 @@ export function startWorker({
   peer.onNotification("plugin.settings.changed", async () => {
     await ready;
     await applyConfig().catch((err) => log(`settings reload failed: ${err}`));
+    await resumed;
+    await service?.onRouteChanged().catch(() => log("cancelling held questions failed"));
   });
 
   // Plain command invocations have no action for us; ignore them.
   peer.onNotification("plugin.command.invoke", () => {});
 
   const shutdown = async () => {
+    service?.stopTimers();
     adapter?.stop();
     try {
       await connector.close();
@@ -205,6 +225,8 @@ export function startWorker({
     host,
     store,
     ready,
+    resumed,
+    pending,
     getService: () => service,
     getAdapter: () => adapter,
     getConnector: () => connector,
