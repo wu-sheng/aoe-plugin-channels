@@ -150,6 +150,23 @@ export class SlackAdapter {
     // Presence signal only (Slack's own message time); never forwarded.
     const tsMs = Number(event.ts) * 1000;
     if (this.activityHandler && Number.isFinite(tsMs) && tsMs > 0) this.activityHandler(tsMs);
+
+    if (this.#isDMRoute()) {
+      // Direct-message route: top-level messages (picker commands) and thread
+      // replies are both forwarded; the core decides what, if anything, to do.
+      if (typeof event.ts !== "string" || !event.ts) return;
+      this.replyHandler({
+        teamId: payload.team_id,
+        channelId: event.channel,
+        userId: event.user,
+        text: typeof event.text === "string" ? event.text : "",
+        ts: event.ts,
+        threadRef: typeof event.thread_ts === "string" && event.thread_ts ? event.thread_ts : null,
+        eventId: payload.event_id || `${event.channel}:${event.ts}`,
+      });
+      return;
+    }
+
     if (!event.thread_ts) return; // only replies inside a question thread.
 
     this.replyHandler({
@@ -184,6 +201,43 @@ export class SlackAdapter {
       unfurl_links: false,
       unfurl_media: false,
     });
+  }
+
+  /**
+   * True when a direct-message event may be acted on right now: the route is
+   * a configured D... channel, the event's workspace, channel and user match
+   * the current settings, auth is verified and Socket Mode is connected.
+   */
+  dmAllowed(e) {
+    if (!e || typeof e !== "object") return false;
+    if (!this.isConfigured() || !this.#isDMRoute() || !this.connected) return false;
+    if (e.teamId !== this.teamId || e.channelId !== this.channelId) return false;
+    return typeof e.userId === "string" && this.allowedUsers.has(e.userId);
+  }
+
+  /**
+   * Post escaped text into the configured DM channel: top-level by default,
+   * or into `threadRef` when given. Refused unless dmAllowed for that route.
+   * Returns { threadRef } (the posted message's ts, or the thread it went into).
+   */
+  async postDM({ teamId, channelId, userId, text, threadRef }) {
+    this.#requireVerified();
+    if (!this.dmAllowed({ teamId, channelId, userId })) {
+      throw new Error("Slack DM route not allowed; refusing to post");
+    }
+    const body = {
+      channel: this.channelId,
+      text: escapeMrkdwn(text),
+      unfurl_links: false,
+      unfurl_media: false,
+    };
+    if (typeof threadRef === "string" && threadRef) body.thread_ts = threadRef;
+    const res = await this.#api("chat.postMessage", body);
+    return { threadRef: body.thread_ts || res.ts };
+  }
+
+  #isDMRoute() {
+    return typeof this.channelId === "string" && this.channelId.startsWith("D");
   }
 
   /**

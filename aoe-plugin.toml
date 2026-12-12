@@ -1,9 +1,9 @@
 id = "ws.remotedev.aoe.channels"
 name = "AoE Channels"
-version = "0.3.1"
+version = "0.4.0"
 api_version = 26
 aoe_version = ">=1.28.0, <2.0.0"
-description = "Ask a human in Slack from inside an AoE session, and route their reply back to that exact session. Explicit MCP ask/reply tools with an optional delay that checks local dashboard event metadata."
+description = "Ask a human in Slack from inside an AoE session, and route their reply back to that exact session. Explicit MCP ask/reply tools with an optional delay that checks local dashboard event metadata. Post to a channel, or to a bot DM where top-level commands list, search and pick sessions and thread replies reach the bound session."
 
 # runtime.worker: run the worker at all.
 # mcp.serve:      offer the ask/reply MCP tools to Claude-family sessions.
@@ -34,8 +34,8 @@ default = ""
 
 [[settings]]
 key = "channel_id"
-label = "Slack channel ID"
-description = "The single channel questions are posted to, e.g. C0123ABCD. Only replies in this channel are routed back."
+label = "Slack channel or DM ID"
+description = "Where questions are posted: a channel (e.g. C0123ABCD) or a bot DM (e.g. D0123ABCD). Only replies here are routed back. In a channel, behavior is unchanged. In a DM, top-level commands list, search and pick sessions, and thread replies go to the bound session."
 type = "string"
 default = ""
 

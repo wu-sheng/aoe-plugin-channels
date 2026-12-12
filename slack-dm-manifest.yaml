@@ -1,0 +1,58 @@
+# Slack app manifest for AoE Channels, direct-message (DM) variant.
+#
+# Use this instead of slack-app-manifest.yaml when questions should go to a
+# direct message with the bot rather than a shared channel. In the bot DM,
+# top-level commands list, search and pick sessions, and thread replies are
+# routed to the bound session.
+#
+# Create the app at https://api.slack.com/apps → "Create New App" → "From a
+# manifest", paste this file, then install it to your workspace. See README.md
+# for the full setup (bot token, app-level token, user IDs).
+#
+# After creating the app you still must, by hand:
+#   1. Basic Information → App-Level Tokens → generate a token with the
+#      `connections:write` scope (the `app_token`, prefix xapp-).
+#   2. Install to Workspace → copy the Bot User OAuth Token
+#      (the `bot_token`, prefix xoxb-).
+#   3. Put both in the 0600 credentials file (see README.md), e.g.
+#      ~/.config/aoe-channels/slack.json: { "bot_token": "...", "app_token": "..." }
+#   4. Open the app's Messages tab in Slack and send it a message. Copy the
+#      DM conversation ID (prefix D) into the plugin's channel_id setting.
+#      No /invite is needed.
+
+display_information:
+  name: AoE Channels
+  description: Ask a human in Slack from inside an Agent of Empires session, and route the reply back to that session.
+  background_color: "#2c2d30"
+
+features:
+  # Messages tab lets users DM the bot. It must be writable so users can send
+  # commands and thread replies.
+  app_home:
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  bot_user:
+    display_name: aoe-channels
+    always_online: true
+
+oauth_config:
+  scopes:
+    bot:
+      # Post questions, command results and follow-ups into the DM.
+      - chat:write
+      # Read the user's top-level commands and thread replies in the bot DM.
+      - im:history
+      # Open the DM conversation with an allowed user.
+      - im:write
+
+settings:
+  # Socket Mode: no public request URL, outbound WebSocket only.
+  socket_mode_enabled: true
+  event_subscriptions:
+    bot_events:
+      # Messages sent to the bot in its DM. No channel events are subscribed.
+      - message.im
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  token_rotation_enabled: false

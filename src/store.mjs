@@ -18,6 +18,37 @@ const STATE_KEY = "state.v1";
 const MAX_VALUE_BYTES = 60000; // safety margin under the host's 64 KiB cap.
 const SEEN_MAX = 400; // recent inbound event ids kept for dedup.
 
+// Explicit DM conversation threads (a Slack user chose a session to talk to).
+// Kept under their own key, separate from ordinary questions, so they are
+// durable: no question TTL, no eviction by ordinary question pressure. Bounded
+// to the most recently opened DM_MAX_ENTRIES and DM_MAX_BYTES. Only routing
+// identifiers and timestamps are stored, never message content.
+const DM_KEY = "dm.v1";
+export const DM_MAX_ENTRIES = 150;
+export const DM_MAX_BYTES = 60000;
+const DM_FIELD_MAX = 256; // per identifier, keeps every record small and bounded.
+
+/** bindDM refused: the question ID or thread is already bound differently. */
+export class DMConflictError extends Error {}
+
+function dmField(name, v) {
+  if (typeof v !== "string" || v.length === 0 || v.length > DM_FIELD_MAX) {
+    throw new TypeError(`bindDM: ${name} must be a non-empty string of at most ${DM_FIELD_MAX} chars`);
+  }
+  return v;
+}
+
+function validDMRecord(rec) {
+  if (!rec || typeof rec !== "object" || Array.isArray(rec)) return false;
+  for (const k of ["session_id", "team_id", "channel_id", "thread_ref", "dm_user_id"]) {
+    if (typeof rec[k] !== "string" || rec[k].length === 0 || rec[k].length > DM_FIELD_MAX) return false;
+  }
+  return Number.isFinite(rec.created_at) && Number.isFinite(rec.opened_at);
+}
+
+const sameThread = (a, b) =>
+  a.team_id === b.team_id && a.channel_id === b.channel_id && a.thread_ref === b.thread_ref;
+
 export function newQuestionId() {
   return "q_" + randomBytes(6).toString("hex");
 }
@@ -33,6 +64,8 @@ export class CorrelationStore {
     this.state = { questions: {}, seen: [] };
     this.seenSet = new Set();
     this.loaded = false;
+    this.dm = {}; // questionId -> DM thread record (key DM_KEY).
+    this.dmLoaded = false;
     this.tail = Promise.resolve(); // serializes load/mutate/persist.
   }
 
@@ -69,6 +102,61 @@ export class CorrelationStore {
     }
     this.seenSet = new Set(this.state.seen);
     this.loaded = true;
+  }
+
+  /**
+   * Load DM threads. Like the main state, a read error propagates (never
+   * treated as empty) and is retried on the next call. Malformed records are
+   * dropped; if stored data somehow binds one thread twice, the earliest
+   * binding wins so a thread is never silently rebound.
+   */
+  async #ensureDMLoaded() {
+    if (this.dmLoaded) return;
+    const stored = await this.host.storageGet(DM_KEY);
+    const raw =
+      stored && typeof stored === "object" && stored.threads && typeof stored.threads === "object"
+        ? stored.threads
+        : {};
+    const entries = Object.entries(raw)
+      .filter(([, rec]) => validDMRecord(rec))
+      .sort((a, b) => a[1].created_at - b[1].created_at);
+    const dm = {};
+    const kept = [];
+    for (const [id, rec] of entries) {
+      if (kept.some((r) => sameThread(r, rec))) continue;
+      dm[id] = { ...rec };
+      kept.push(rec);
+    }
+    this.dm = dm;
+    this.dmLoaded = true;
+  }
+
+  /** Evict least recently opened DM threads until within count and bytes. */
+  #boundDM(keep) {
+    const ids = Object.keys(this.dm)
+      .filter((id) => id !== keep) // the record just opened is the newest; never evict it.
+      .sort((a, b) => this.dm[a].opened_at - this.dm[b].opened_at);
+    if (keep !== undefined && Object.hasOwn(this.dm, keep)) ids.push(keep);
+    while (ids.length > DM_MAX_ENTRIES) delete this.dm[ids.shift()];
+    while (ids.length > 0 && Buffer.byteLength(JSON.stringify({ threads: this.dm }), "utf8") > DM_MAX_BYTES) {
+      delete this.dm[ids.shift()];
+    }
+  }
+
+  /** Persist DM threads; on a failed write, memory rolls back to `before`. */
+  async #persistDM(before, keep) {
+    this.#boundDM(keep);
+    try {
+      await this.host.storageSet(DM_KEY, { threads: this.dm });
+    } catch (err) {
+      this.dm = before;
+      throw err;
+    }
+  }
+
+  #dmLookupById(questionId) {
+    const rec = Object.hasOwn(this.dm, questionId) ? this.dm[questionId] : null;
+    return rec ? { questionId, ...rec } : null;
   }
 
   #pruneExpiredAndCount(maxQuestions) {
@@ -156,6 +244,9 @@ export class CorrelationStore {
   /** Live (non-expired) record for a question, or null. */
   getQuestion(questionId) {
     return this.#withLock(async () => {
+      await this.#ensureDMLoaded();
+      const dmRec = this.#dmLookupById(questionId);
+      if (dmRec) return dmRec; // DM threads never expire by question TTL.
       const rec = this.state.questions[questionId];
       if (!rec) return null;
       if (rec.expires_at <= this.now()) {
@@ -174,6 +265,12 @@ export class CorrelationStore {
    */
   findByThreadRef(threadRef, { teamId, channelId }) {
     return this.#withLock(async () => {
+      await this.#ensureDMLoaded();
+      for (const [id, rec] of Object.entries(this.dm)) {
+        if (rec.thread_ref === threadRef && rec.team_id === teamId && rec.channel_id === channelId) {
+          return { questionId: id, ...rec };
+        }
+      }
       const t = this.now();
       for (const [id, rec] of Object.entries(this.state.questions)) {
         if (rec.thread_ref !== threadRef) continue;
@@ -207,7 +304,11 @@ export class CorrelationStore {
     });
   }
 
-  /** Drop every correlation for a session (lifecycle cleanup). */
+  /**
+   * Drop every correlation for a session (lifecycle cleanup), including its DM
+   * threads. Ordinary questions are cleared first, so a DM storage failure
+   * still removes them; the DM error is then rethrown.
+   */
   dropSession(sessionId) {
     return this.#withLock(async () => {
       let changed = false;
@@ -218,7 +319,78 @@ export class CorrelationStore {
         }
       }
       if (changed) await this.#persist();
-      return changed;
+      await this.#ensureDMLoaded();
+      const before = { ...this.dm };
+      let dmChanged = false;
+      for (const [id, rec] of Object.entries(this.dm)) {
+        if (rec.session_id === sessionId) {
+          delete this.dm[id];
+          dmChanged = true;
+        }
+      }
+      if (dmChanged) await this.#persistDM(before);
+      return changed || dmChanged;
+    });
+  }
+
+  /**
+   * Durably bind a Slack thread (threadRef = root ts) in team/channel to a
+   * session, for an explicit user-chosen DM conversation. The record has no
+   * TTL and is not evicted by ordinary questions; only the newest
+   * DM_MAX_ENTRIES opened threads (and DM_MAX_BYTES) are kept.
+   *
+   * Binding is unique and never rebinds: if the question ID or the
+   * team/channel/thread is already bound to anything different (including a
+   * live ordinary question), this throws DMConflictError and changes nothing.
+   * Repeating an identical bind is idempotent and refreshes opened_at.
+   * Resolves to the stored record. A failed write leaves state unchanged.
+   */
+  async bindDM({ questionId, sessionId, teamId, channelId, userId, threadRef } = {}) {
+    const want = {
+      session_id: dmField("sessionId", sessionId),
+      team_id: dmField("teamId", teamId),
+      channel_id: dmField("channelId", channelId),
+      thread_ref: dmField("threadRef", threadRef),
+      dm_user_id: dmField("userId", userId),
+    };
+    dmField("questionId", questionId);
+    return this.#withLock(async () => {
+      await this.#ensureDMLoaded();
+      const t = this.now();
+      const existing = Object.hasOwn(this.dm, questionId) ? this.dm[questionId] : null;
+      if (existing) {
+        for (const k of Object.keys(want)) {
+          if (existing[k] !== want[k]) {
+            throw new DMConflictError(`question ${questionId} is already bound to a different DM thread`);
+          }
+        }
+      }
+      for (const [id, rec] of Object.entries(this.dm)) {
+        if (id !== questionId && sameThread(rec, want)) {
+          throw new DMConflictError("this Slack thread is already bound to another DM conversation");
+        }
+      }
+      for (const [id, rec] of Object.entries(this.state.questions)) {
+        if (rec.expires_at <= t) continue;
+        const idClash = id === questionId;
+        const threadClash = sameThread(rec, want);
+        if (!idClash && !threadClash) continue;
+        if (!idClash || !threadClash || rec.session_id !== want.session_id) {
+          throw new DMConflictError("question ID or Slack thread is already bound to another question");
+        }
+      }
+      const before = { ...this.dm };
+      this.dm[questionId] = { ...want, created_at: existing ? existing.created_at : t, opened_at: t };
+      await this.#persistDM(before, questionId);
+      return this.#dmLookupById(questionId);
+    });
+  }
+
+  /** Test/introspection helper: count of DM threads held. */
+  dmSize() {
+    return this.#withLock(async () => {
+      await this.#ensureDMLoaded();
+      return Object.keys(this.dm).length;
     });
   }
 

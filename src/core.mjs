@@ -10,15 +10,28 @@
 //   async postReply({ channelId, threadRef, text }) -> void
 //   onHumanReply(cb)  // cb({ threadRef, userId, text, eventId, teamId, channelId })
 //
+// Direct-message routes (a configured channel id starting with "D") also use:
+//   dmAllowed(e): boolean                    // team/channel/user/auth/connected, now
+//   async postDM({ teamId, channelId, userId, text, threadRef? }) -> { threadRef }
+// and the adapter forwards every trusted DM (top-level or thread) to the same
+// callback with { teamId, channelId, userId, text, ts, threadRef|null, eventId }.
+//
 // The adapter does channel-specific authorization (workspace, channel, allowed
 // users, bot-loop prevention) before it calls `cb`. The core adds correlation,
 // the team+channel binding, durable dedup (only once an event correlates), and
 // the session-ownership scope checks below.
 
 import { PendingFullError, PENDING_MAX_QUESTION_BYTES } from "./store.mjs";
+import { Picker } from "./picker.mjs";
 
 const TOOL_ASK = "ask";
 const TOOL_REPLY = "reply";
+const DM_QUEUE_MAX = 64; // direct messages waiting for serial handling
+const GONE_KINDS = new Set(["session_not_found", "session_archived", "session_trashed"]);
+
+function isDMChannel(channelId) {
+  return typeof channelId === "string" && channelId.startsWith("D");
+}
 
 function textResult(text, isError = false) {
   const result = { content: [{ type: "text", text }] };
@@ -65,6 +78,14 @@ export class ChannelService {
     this.timers = timers ?? { setTimeout, clearTimeout };
     this.deadlineTimers = new Map(); // questionId -> timer handle
     this.adaptive = null; // set by Adaptive (adaptive global delivery)
+    this.dmQueue = []; // trusted DM events, handled one at a time
+    this.dmRunning = false;
+    // Optional fallback for sessions without the MCP reply tool (set by the
+    // worker in production): a DMReturn instance, and a predicate taking the
+    // sessions.list entry and returning false when the reply tool is missing.
+    this.dmReturn = null;
+    this.replyToolAvailable = null;
+    this.picker = new Picker(this);
     channel.onHumanReply((reply) => this.#onHumanReply(reply));
   }
 
@@ -137,18 +158,37 @@ export class ChannelService {
           "Default false. true only if this choice prevents you from doing any further work until it is answered.",
       };
     }
+    if (isDMChannel(this.channel.channelId)) {
+      tools[0].description +=
+        " For a follow-up clarification in an existing Slack conversation you MUST pass the question_id from " +
+        "that conversation's message (or call `reply` with that question_id instead); the question is then " +
+        "posted into that exact thread. Omit question_id only for an independent question, which starts a new thread.";
+      tools[0].inputSchema.properties.question_id = {
+        type: "string",
+        description:
+          "For a follow-up clarification in a Slack conversation: you MUST pass the question_id from that " +
+          "message (or use `reply` with that id). The question goes into that exact thread. " +
+          "Independent questions omit it.",
+      };
+    }
     return tools.concat([
       {
         name: TOOL_REPLY,
-        description:
-          "Send a follow-up message into the thread of a question YOU asked from THIS session. " +
-          "Use it to answer a human's follow-up or add context. Requires the question_id returned by ask.",
+        description: isDMChannel(this.channel.channelId)
+          ? "Send a message into the Slack thread of a question YOU asked from THIS session, or into a Slack " +
+            "direct-message conversation linked to THIS session. Use it for every answer to a human's message and " +
+            "for any follow-up question, so it stays in the same thread. Requires the question_id returned by ask " +
+            "or given in the delivered direct message."
+          : "Send a follow-up message into the thread of a question YOU asked from THIS session. " +
+            "Use it to answer a human's follow-up or add context. Requires the question_id returned by ask.",
         inputSchema: {
           type: "object",
           properties: {
             question_id: {
               type: "string",
-              description: "The question_id returned by a previous ask from this session.",
+              description: isDMChannel(this.channel.channelId)
+                ? "The question_id returned by a previous ask from this session, or given in a delivered direct message."
+                : "The question_id returned by a previous ask from this session.",
             },
             message: { type: "string", description: "The follow-up message to post into the thread." },
           },
@@ -224,6 +264,20 @@ export class ChannelService {
   async #ask(sessionId, args) {
     const question = typeof args.question === "string" ? args.question.trim() : "";
     if (!question) return textResult("`question` is required and must be a non-empty string.", true);
+    // A follow-up in an existing DM-route thread. Present at all (even empty)
+    // means "this thread": never fall back to a new thread or guess one.
+    if (Object.hasOwn(args, "question_id")) {
+      if (isDMChannel(this.channel.channelId)) {
+        return this.#askFollowUp(sessionId, args.question_id, question);
+      }
+      // The route is no longer a DM (settings changed): never open a new
+      // channel thread for a stale follow-up ID.
+      return textResult(
+        "This question_id belongs to a DM thread, but the Slack route is no longer a DM. " +
+          "Nothing was posted. Call `ask` without question_id to start a new thread.",
+        true,
+      );
+    }
     if (this.#adaptiveOn()) return this.#askAdaptive(sessionId, question, args.blocking === true);
     if (this.#waitSeconds() > 0) return this.#askDashboardFirst(sessionId, question);
     const questionId = this.newId();
@@ -736,7 +790,38 @@ export class ChannelService {
     const message = typeof args.message === "string" ? args.message.trim() : "";
     if (!questionId) return textResult("`question_id` is required.", true);
     if (!message) return textResult("`message` is required and must be non-empty.", true);
+    const refused = await this.#sendToThread(sessionId, questionId, message, TOOL_REPLY);
+    if (refused) return refused;
+    return textResult(`Follow-up sent to the thread for ${questionId}.`);
+  }
 
+  /** ask with question_id: post into that exact existing thread, with reply's checks. */
+  async #askFollowUp(sessionId, rawId, question) {
+    const questionId = typeof rawId === "string" ? rawId.trim() : "";
+    if (!questionId) {
+      return textResult(
+        "`question_id` was given but is empty, so this question was NOT sent. Pass the question_id of the " +
+          "Slack conversation this follow-up belongs to, or omit question_id entirely for an independent question.",
+        true,
+      );
+    }
+    const refused = await this.#sendToThread(sessionId, questionId, question, TOOL_ASK);
+    if (refused) return refused;
+    return textResult(
+      `Posted your follow-up question into the existing Slack thread for question_id=${questionId}.\n\n` +
+        "This is asynchronous. END YOUR TURN now. When the human replies in that thread their message will be " +
+        "delivered to this session.\n" +
+        `Send every further answer or follow-up for this conversation with \`reply\` (or \`ask\`) and ` +
+        `question_id=${questionId}.`,
+    );
+  }
+
+  /**
+   * Shared by reply and follow-up ask: validate ownership, route, DM user and
+   * session, then post into the record's thread. Returns an error result, or
+   * null once posted. Never targets any thread other than questionId's.
+   */
+  async #sendToThread(sessionId, questionId, message, name) {
     const rec = await this.store.getQuestion(questionId);
     if (!rec && this.pending) {
       const held = await this.pending.transact((items) => items[questionId]?.session_id ?? null);
@@ -763,12 +848,45 @@ export class ChannelService {
         true,
       );
     }
-    if (this.#slackDown()) return this.#downResult(TOOL_REPLY);
+    if (rec.dm_user_id) {
+      // A DM conversation: the bound user must still be allowed, the DM route
+      // live and the session deliverable right now (all may have changed).
+      if (this.channel.connected === false) return this.#downResult(name);
+      const dmRefused = textResult(
+        `The Slack direct-message conversation for ${questionId} is no longer allowed by the plugin settings; cannot reply.`,
+        true,
+      );
+      const dmRoute = { teamId: rec.team_id, channelId: rec.channel_id, userId: rec.dm_user_id };
+      if (!this.#dmOk(dmRoute)) return dmRefused;
+      let sessions;
+      try {
+        sessions = await this.host.sessionsList();
+      } catch {
+        return textResult(`Could not verify this session for ${questionId}, so nothing was sent. Try again.`, true);
+      }
+      const s = (Array.isArray(sessions) ? sessions : []).find((x) => x && x.id === sessionId);
+      if (!ChannelService.#isDeliverable(s, this.now())) {
+        return textResult(
+          `This session is not available (archived, snoozed or trashed), so nothing was sent for ${questionId}.`,
+          true,
+        );
+      }
+      if (!this.#dmOk(dmRoute)) return dmRefused; // route changed while listing
+    }
+    if (this.#slackDown()) return this.#downResult(name);
     await this.channel.postReply({ channelId: rec.channel_id, threadRef: rec.thread_ref, text: message });
-    return textResult(`Follow-up sent to the thread for ${questionId}.`);
+    return null;
   }
 
-  async #onHumanReply({ threadRef, userId, text, eventId, teamId, channelId }) {
+  #onHumanReply(event) {
+    if (event && isDMChannel(event.channelId)) {
+      this.#enqueueDM(event);
+      return;
+    }
+    return this.#onChannelReply(event);
+  }
+
+  async #onChannelReply({ threadRef, userId, text, eventId, teamId, channelId }) {
     try {
       // Correlate first: the reply must match a known thread in the same team
       // and channel. Only a correlated event is de-duplicated, so uncorrelated
@@ -780,26 +898,221 @@ export class ChannelService {
         const fresh = await this.store.markSeen(eventId);
         if (!fresh) return; // a Socket Mode retry/redelivery of an event we handled.
       }
-
-      const body =
-        `[AoE Channels] A human (Slack user ${userId}) replied to your question ${rec.questionId}:\n\n` +
-        `${text}\n\n` +
-        `To answer their follow-up in the same Slack thread, call the \`reply\` tool with ` +
-        `question_id="${rec.questionId}".`;
-      try {
-        await this.host.sessionMessageSend(rec.session_id, body);
-      } catch (err) {
-        const kind = err?.data?.kind;
-        if (kind === "session_not_found" || kind === "session_archived" || kind === "session_trashed") {
-          // The target session is gone: drop its correlations so we stop trying.
-          await this.store.dropSession(rec.session_id);
-          await this.#dropPendingForSession(rec.session_id);
-        }
-        this.log(`deliver to session failed (${kind ?? "error"})`);
-      }
+      await this.#deliverQuestionReply(rec, userId, text);
     } catch {
       this.log("handling human reply failed");
     }
+  }
+
+  /** Deliver a human reply to an ordinary ask's thread (v0.1 behavior). */
+  async #deliverQuestionReply(rec, userId, text) {
+    const body =
+      `[AoE Channels] A human (Slack user ${userId}) replied to your question ${rec.questionId}:\n\n` +
+      `${text}\n\n` +
+      `To answer their follow-up in the same Slack thread, call the \`reply\` tool with ` +
+      `question_id="${rec.questionId}".`;
+    try {
+      await this.host.sessionMessageSend(rec.session_id, body);
+    } catch (err) {
+      const kind = err?.data?.kind;
+      if (GONE_KINDS.has(kind)) {
+        // The target session is gone: drop its correlations so we stop trying.
+        await this.#forgetSession(rec.session_id);
+      }
+      this.log(`deliver to session failed (${kind ?? "error"})`);
+    }
+  }
+
+  // ---- Direct messages (configured channel D...) ----
+  //
+  // Every trusted DM is handled serially from a bounded queue. Each event is
+  // rechecked against the current route, durably marked seen before any
+  // effect, then offered to the picker (top-level commands, menu replies).
+  // Other thread replies go to the record bound to that thread: a DM
+  // conversation (store.bindDM, has dm_user_id) or an ordinary ask. Nothing
+  // is ever routed to a session other than the one the thread is bound to.
+
+  #enqueueDM(e) {
+    if (this.dmQueue.length >= DM_QUEUE_MAX) {
+      this.log("direct-message queue full; event dropped");
+      return;
+    }
+    this.dmQueue.push(e);
+    if (!this.dmRunning) void this.#drainDM();
+  }
+
+  async #drainDM() {
+    this.dmRunning = true;
+    try {
+      while (this.dmQueue.length > 0) {
+        const e = this.dmQueue.shift();
+        try {
+          await this.#handleDM(e);
+        } catch {
+          this.log("handling direct message failed");
+        }
+      }
+    } finally {
+      this.dmRunning = false;
+    }
+  }
+
+  #dmOk(e) {
+    try {
+      return this.channel.dmAllowed?.(e) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Short status into the DM thread (or under the message); never throws. */
+  async #dmFeedback(e, text, threadRef = e.threadRef || e.ts) {
+    if (!this.#dmOk(e)) return;
+    try {
+      await this.channel.postDM({ teamId: e.teamId, channelId: e.channelId, userId: e.userId, text, threadRef });
+    } catch {
+      this.log("direct-message feedback failed");
+    }
+  }
+
+  async #handleDM(e) {
+    if (!e || typeof e.ts !== "string" || !e.ts) return;
+    if (!this.#dmOk(e)) return;
+    const key = e.eventId || `dm:${e.teamId}:${e.channelId}:${e.ts}`;
+    let fresh;
+    try {
+      fresh = await this.store.markSeen(key);
+    } catch {
+      this.log("recording direct message failed; not handled");
+      return;
+    }
+    if (!fresh) return; // a Socket Mode retry/redelivery
+    if (!this.#dmOk(e)) return; // route changed during the write
+
+    let handled;
+    try {
+      handled = await this.picker.handle(e);
+    } catch {
+      this.log("direct-message picker failed");
+      await this.#dmFeedback(e, "AoE Channels could not process that message. Check the plugin worker log.");
+      return;
+    }
+    if (handled || !e.threadRef) return;
+
+    let rec;
+    try {
+      rec = await this.store.findByThreadRef(e.threadRef, { teamId: e.teamId, channelId: e.channelId });
+    } catch {
+      this.log("direct-message thread lookup failed");
+      await this.#dmFeedback(e, "AoE Channels could not look up this thread right now. Nothing was delivered. Try again.");
+      return;
+    }
+    if (!rec) {
+      await this.#dmFeedback(
+        e,
+        "This thread is not linked to a session (the link may have expired). Nothing was delivered. " +
+          "Send `sessions` as a new message to pick a session.",
+      );
+      return;
+    }
+    // Both DM conversations (dm_user_id) and ordinary asks posted in this DM.
+    await this.#deliverDM(e, rec);
+  }
+
+  async #deliverDM(e, rec) {
+    const qid = rec.questionId;
+    if (rec.dm_user_id && rec.dm_user_id !== e.userId) {
+      await this.#dmFeedback(e, "This conversation belongs to another Slack user. Nothing was delivered.");
+      return;
+    }
+    let sessions;
+    try {
+      sessions = await this.host.sessionsList();
+    } catch {
+      this.log("direct message not delivered: sessions.list failed");
+      await this.#dmFeedback(e, "AoE Channels could not check the session right now. Nothing was delivered. Try again.");
+      return;
+    }
+    const s = sessions.find((x) => x && x.id === rec.session_id);
+    if (!ChannelService.#isDeliverable(s, this.now())) {
+      await this.#dmFeedback(
+        e,
+        "The session for this thread is no longer available (missing, archived, snoozed or trashed). " +
+          "Nothing was delivered. Send `sessions` as a new message to pick another.",
+      );
+      return;
+    }
+    if (!this.#dmOk(e)) return; // route changed while listing: no effects
+    const label = this.#labelFrom(sessions, rec.session_id);
+    const intro = rec.dm_user_id
+      ? `[AoE Channels] Slack user ${e.userId} sent you a direct message (conversation question_id=${qid}):`
+      : `[AoE Channels] Slack user ${e.userId} replied in the direct-message thread of your question ${qid}:`;
+    let body =
+      `${intro}\n\n` +
+      `${e.text}\n\n` +
+      `ANSWER USING the \`reply\` tool of the AoE Channels MCP server (channels) with question_id="${qid}". ` +
+      "Send every answer and every follow-up for this user through `reply` with that same question_id, or, " +
+      `for a follow-up question, \`ask\` with question_id="${qid}", so it appears in the SAME Slack thread. ` +
+      "Your normal chat output is not sent to Slack, and `ask` without question_id would start a different thread.";
+
+    // Fallback for an already-running session that lacks the MCP reply tool:
+    // a one-use local command, issued before sending and cancelled on failure.
+    let fallback = null;
+    if (this.dmReturn && this.replyToolAvailable && !this.#hasReplyTool(s)) {
+      try {
+        fallback = await this.dmReturn.issue(rec.session_id, qid);
+      } catch {
+        fallback = null;
+      }
+      if (!fallback || typeof fallback.hint !== "string" || !fallback.hint) {
+        this.#cancelFallback(fallback);
+        fallback = null;
+      }
+      if (!this.#dmOk(e)) {
+        this.#cancelFallback(fallback); // route changed while issuing: no effects
+        return;
+      }
+      if (fallback) {
+        body +=
+          "\n\nONLY IF the `reply` tool is not available to you, and you have not already answered this " +
+          `message, send your answer once with this local command instead:\n${fallback.hint}`;
+      }
+    }
+    let res;
+    try {
+      res = await this.host.sessionMessageSend(rec.session_id, body);
+    } catch (err) {
+      this.#cancelFallback(fallback);
+      const kind = err?.data?.kind;
+      if (GONE_KINDS.has(kind)) await this.#forgetSession(rec.session_id).catch(() => {});
+      this.log(`deliver direct message failed (${kind ?? "error"})`);
+      await this.#dmFeedback(
+        e,
+        `Could not deliver to ${label.title} (${label.shortId})${GONE_KINDS.has(kind) ? ": the session is gone" : ""}. ` +
+          "Nothing was sent to any other session.",
+      );
+      return;
+    }
+    const disposition = String(res?.disposition ?? "").toLowerCase();
+    const who = `${label.title} (${label.shortId})`;
+    let receipt;
+    if (disposition.includes("queue")) receipt = `Queued for ${who}; the agent gets it after its current turn.`;
+    else if (/sent|deliver|accept/.test(disposition)) receipt = `Delivered to ${who}.`;
+    else receipt = `Handed to AoE for ${who}.`;
+    if (res?.revived === true) receipt += " The session was resumed to receive it.";
+    await this.#dmFeedback(e, receipt, rec.thread_ref || e.threadRef);
+  }
+
+  /** Live (see #isLive) and not snoozed: a DM may be delivered to it. */
+  static #isDeliverable(s, nowMs) {
+    if (!ChannelService.#isLive(s)) return false;
+    if (s.snoozed === true || s.is_snoozed === true || s.snoozed_at) return false;
+    if (String(s.status ?? s.state ?? "").toLowerCase() === "snoozed") return false;
+    if (s.snoozed_until) {
+      const n = typeof s.snoozed_until === "number" ? s.snoozed_until : Date.parse(String(s.snoozed_until));
+      if (!Number.isFinite(n) || n > nowMs) return false; // unknown format fails closed
+    }
+    return true;
   }
 
   /** React to host session lifecycle events (needs session.read). */
@@ -808,8 +1121,33 @@ export class ChannelService {
     const sessionId = params?.session_id;
     if (!sessionId) return;
     if (kind === "deleted" || kind === "trashed" || kind === "archived") {
+      await this.#forgetSession(sessionId);
+    }
+  }
+
+  /** Drop a session's correlations and held questions; held ones go even if the first fails. */
+  async #forgetSession(sessionId) {
+    try {
       await this.store.dropSession(sessionId);
+    } finally {
       await this.#dropPendingForSession(sessionId);
+    }
+  }
+
+  /** Whether the session can call the MCP reply tool; unknown counts as yes (no fallback). */
+  #hasReplyTool(session) {
+    try {
+      return this.replyToolAvailable(session) !== false;
+    } catch {
+      return true;
+    }
+  }
+
+  #cancelFallback(fallback) {
+    try {
+      fallback?.cancel?.();
+    } catch {
+      this.log("cancelling reply fallback failed");
     }
   }
 }

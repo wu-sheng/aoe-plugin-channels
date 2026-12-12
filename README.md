@@ -1,16 +1,36 @@
 # AoE Channels
 
-Let an [Agent of Empires](https://www.agent-of-empires.com/) session ask a question in Slack. Reply in that thread to continue the same session, even when several agents are working in the same repository.
+Choose an existing [Agent of Empires](https://www.agent-of-empires.com/) session from a Slack DM, or let the agent start a thread with a question. Reply in that thread to continue the same session, even when several agents are working in the same repository.
 
 AoE Channels runs as an AoE plugin worker. Slack is its first messaging integration. The worker uses [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/) over an outbound connection. It needs no public webhook, separate service, or desktop app.
 
-## Try it
+## Start a conversation in a DM
+
+After [setup](#1-create-the-slack-app), open the app's **Messages** tab in Slack. Send `sessions` as a new message. You can also ask “Could you list active sessions?”
+
+| Send in the DM | Result |
+| --- | --- |
+| `sessions` | Active sessions, with the agent, status and a short ID |
+| `all` | Include idle and stopped sessions |
+| `search observability` | Search titles, agent names and ID prefixes, including idle sessions |
+| `next` or `prev` | Move through a long list |
+| `2` | Pick the second result from the latest list. To pick from an older list, reply under that list. |
+| `open <title or ID prefix>` | Open a unique match, or see a list of candidates |
+| `help` | Show the available commands |
+
+**Every pick starts a new Slack thread.** Choose **Reply in thread** under the bot's new session message to send your first prompt. Continue there for answers and clarifying questions. Pick the same session again for a different topic. Both threads share the agent's existing session and history. The plugin never chooses a default agent for unrelated DM text.
+
+Lists last 15 minutes in the worker's memory. Numbers refer to the IDs in the list you saw. Archived, trashed and snoozed sessions are excluded. The bot checks the session again before delivering a reply. If the agent is busy, AoE may queue your message.
+
+When a DM arrives, the prompt tells the agent to call `reply` with that thread's `question_id` for each answer. A follow-up `ask` carrying the same ID goes directly into that thread. Independent questions omit the ID and follow the usual notification policy. These are explicit tool calls. The worker never mirrors the agent's transcript to Slack.
+
+## Let an agent start a thread
 
 After setup, start a new structured session and tell the agent:
 
 > Use the Channels ask tool to ask me which chart to show first. Wait for my Slack reply. Then confirm my choice in the same thread using the reply tool.
 
-The Slack message includes the AoE session title, agent, a short session ID, and a question ID. The bot has one Slack identity across sessions. Each question that reaches Slack starts its own thread.
+The Slack message includes the AoE session title, agent, a short session ID, and a question ID. The bot has one Slack identity across sessions. Each independent question that reaches Slack starts its own thread.
 
 - **`ask`** returns a question ID and asks the agent to end its turn. It posts immediately unless you enable the [dashboard wait](#dashboard-first-wait) or [adaptive delivery](#adaptive-delivery).
 - **A human thread reply** from an allowed user goes to the session that asked. AoE can resume a stopped session or queue the reply while the agent works.
@@ -22,14 +42,16 @@ Ordinary chat, progress updates, and transcripts stay out of Slack. With adaptiv
 
 - Agent of Empires 1.28 or later in the 1.x series, running `aoe serve` with a reachable MCP endpoint for Claude Code.
 - Node.js 22.15 or later. The worker uses built-in APIs and needs no npm dependencies.
-- A Slack workspace where you can create and install an app. Use a dedicated channel and invite only trusted participants.
+- A Slack workspace where you can create and install an app. Use a one-to-one DM or a dedicated channel with trusted members.
 
 ## 1. Create the Slack app
 
-1. Open [Your Apps](https://api.slack.com/apps), choose **Create New App → From a manifest**, and paste [slack-app-manifest.yaml](slack-app-manifest.yaml).
+1. Open [Your Apps](https://api.slack.com/apps), choose **Create New App → From a manifest**, and paste the [DM manifest](slack-dm-manifest.yaml) for session selection or the [channel manifest](slack-app-manifest.yaml) for a shared channel.
 2. Install the app to your workspace. Copy its **Bot User OAuth Token** (`xoxb-…`).
 3. Under **Basic Information → App-Level Tokens**, generate a token with the `connections:write` scope. Copy this **app token** (`xapp-…`).
-4. In the destination channel, run `/invite @aoe-channels`.
+4. For a DM, open the installed app's **Messages** tab. Copy the link to a message and use the `D…` conversation ID following `/archives/` as `channel_id`. Set `allowed_user_ids` to your member ID. For a channel, invite the bot with `/invite @aoe-channels`.
+
+To adapt an existing app for DMs, enable **App Home → Messages Tab** and allow users to send messages. Add the `message.im` bot event, grant `chat:write` and `im:history`, and reinstall the app. The DM manifest includes `im:write` so an installer can use `conversations.open` to obtain the conversation ID. The plugin uses the ID you configure.
 
 In a Slack web URL of the form `https://app.slack.com/client/T…/C…`, the first ID identifies the workspace and the second identifies the channel. Use **Copy member ID** in the profile menu for each person allowed to reply.
 
@@ -148,6 +170,8 @@ Both paths expose `ask` and `reply` under the same MCP server name, `ws_remotede
 | Claude Code | AoE's native plugin MCP endpoint |
 | Codex, Kiro, and other host agents accepting stdio MCP | A small [stdio connector](CONNECTOR.md) for each session, using a private Unix socket to reach the shared worker |
 
+If a host agent lacks a working MCP reply tool, a DM prompt includes a one-use local command as a fallback. It accepts the answer on standard input. The worker checks the same thread and session before posting. The key works for one reply, expires in an hour or on worker restart, and appears in the session prompt. Keep the command private. The agent still needs to use a tool or run the command to answer. Receiving a delivery confirmation only means that AoE accepted the message.
+
 Terminal-only sessions receive no tools. The connector requires a Unix host and cannot serve sandboxed agents. Claude Code in a sandbox depends on [AoE's native MCP routing](https://github.com/agent-of-empires/agent-of-empires/blob/v1.28.0/docs/plugin-api.md#serving-mcp-servers-api_version--26).
 
 ## Permissions and privacy
@@ -161,13 +185,14 @@ Terminal-only sessions receive no tools. The connector requires a Unix host and 
 | `session.read` | Look up session names and tools and remove associations when a session is archived, trashed, or deleted |
 | `session.message` | Deliver replies. AoE grants access to any session, and the plugin restricts delivery to the session associated with the Slack thread. |
 
-Slack sends the app message events for public and private channels the bot has joined. The worker filters these events by workspace, channel, thread, and allowed user. It ignores bot messages, edits, deletes, and unrelated chatter. The optional dashboard wait reads local event metadata as described above. Anyone who can read the channel can see the questions, session labels, and follow-ups.
+The DM manifest subscribes to direct messages sent to the app. The channel manifest subscribes to messages in public and private channels the bot has joined. The worker filters these events by workspace, channel, thread, and allowed user. It ignores bot messages, edits, deletes, and unrelated chatter. The optional dashboard wait reads local event metadata as described above. Anyone who can read the channel can see the questions, session labels, and follow-ups.
 
 **Treat allowed users as trusted operators.** Their replies enter the agent session as messages and can trigger work with that session's permissions. AoE plugins run under the daemon's OS account. Review the code before installing.
 
 ## Delivery limits
 
-- Links between threads and sessions survive worker restarts. By default they expire after 24 hours. The oldest can expire sooner if the count or storage limit is reached. Changing the workspace or channel prevents replies to old threads through the new route.
+- Selected DM conversations survive worker restarts and have no inactivity timeout. The worker keeps up to 150 of the most recently opened conversations within a 60,000-byte budget in `dm.v1`. Each link records IDs and timestamps. Archiving, trashing or deleting a session removes its links. A missing link never redirects to another session.
+- Threads started by an agent's independent question survive worker restarts. By default they expire after 24 hours. The oldest can expire sooner if the count or storage limit is reached. Changing the workspace or channel prevents replies to old threads through the new route.
 - Restart already-running stdio sessions after a worker or daemon restart to reconnect their tools. Incoming replies can still reach the original sessions while the connector is disconnected.
 - Delivery is best effort. Socket Mode retries are deduplicated within a bounded history. A reply may be lost during an outage or if AoE rejects delivery. Check the session before retrying an important instruction.
 

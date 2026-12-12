@@ -33,6 +33,9 @@ export function startWorker({
   // entrypoint passes the real path, tests pass a temporary one.
   statusPath,
   statusOptions = {}, // test hook: pid, isAlive, refreshMs, timers
+  // One-use local reply command for live sessions without the MCP reply tool.
+  // Production only by default, so unit tests never hold its listeners.
+  dmReturnEnabled = Boolean(statusPath),
   log = (msg) => process.stderr.write(`[aoe-channels] ${msg}\n`),
 } = {}) {
   const peer = new Peer({ input, output, log });
@@ -50,6 +53,49 @@ export function startWorker({
   let verified = null;
   const status = statusPath ? new SlackStatus({ path: statusPath, now, timers, log, ...statusOptions }) : null;
   let stopping = false;
+  let dmReturn = null;
+  // Sessions observed listing or calling our MCP tools in this worker, keyed by
+  // the session_id AoE (or the connector's binding) supplied. Agent type or a
+  // rewrite alone is no evidence: a Claude session started before installation,
+  // or an agent that ignored the connector, has no reply tool. Bounded, oldest
+  // evicted first; sessions without evidence get the one-use fallback.
+  const MAX_TOOL_SESSIONS = 512;
+  const toolSessions = new Set();
+  const noteToolSession = (id) => {
+    if (typeof id !== "string" || !id || stopping) return;
+    toolSessions.delete(id); // refresh recency
+    toolSessions.add(id);
+    while (toolSessions.size > MAX_TOOL_SESSIONS) toolSessions.delete(toolSessions.values().next().value);
+  };
+  const replyToolAvailable = (s) => !!s && typeof s.id === "string" && toolSessions.has(s.id);
+  // Loaded lazily (and only when enabled) so the module is optional on disk.
+  const loadDMReturn = async () => {
+    if (!dmReturnEnabled || stopping) return null;
+    try {
+      const { DMReturn } = await import("./dm-return.mjs");
+      // The callback goes through the ordinary reply tool: same identity,
+      // ownership, route and session checks as an MCP call.
+      const instance = new DMReturn({
+        send: async ({ sessionId, questionId, message }) => {
+          if (!service || typeof sessionId !== "string" || !sessionId) return false;
+          const res = await service.callTool({
+            sessionId,
+            name: "reply",
+            args: { question_id: questionId, message },
+          });
+          return !!res && res.isError !== true;
+        },
+      });
+      if (stopping) {
+        await instance.close?.();
+        return null;
+      }
+      return instance;
+    } catch {
+      log("reply fallback unavailable");
+      return null;
+    }
+  };
   // Connected means: configured, auth verified, a live Socket Mode hello, and
   // adaptive delivery enabled. Recomputed on every connection or config change.
   const publishStatus = () => {
@@ -104,6 +150,9 @@ export function startWorker({
         statePath: presencePath,
         readNative,
       });
+      dmReturn = await loadDMReturn();
+      service.dmReturn = dmReturn;
+      service.replyToolAvailable = dmReturn ? replyToolAvailable : null;
     } else {
       // Routing can change without a restart; tokens come from the credentials
       // file. If the team or either token changed, drop the old connection (and
@@ -169,8 +218,12 @@ export function startWorker({
         ? { tools: [] }
         : { content: [{ type: "text", text: "Worker not ready." }], isError: true };
     }
-    if (method === "mcp.tools.list") return service.listTools();
+    if (method === "mcp.tools.list") {
+      noteToolSession(params?.session_id);
+      return service.listTools();
+    }
     if (method === "mcp.tools.call") {
+      noteToolSession(params?.session_id);
       return service.callTool({
         sessionId: params.session_id ?? null,
         name: params.name,
@@ -204,9 +257,11 @@ export function startWorker({
     return [{ name: SERVER_NAME, prefix: true }];
   });
 
-  peer.onRequest("mcp.tools.list", async () => {
+  peer.onRequest("mcp.tools.list", async (params) => {
     await ready;
-    return service ? service.listTools() : { tools: [] };
+    if (!service) return { tools: [] };
+    noteToolSession(params?.session_id);
+    return service.listTools();
   });
 
   peer.onRequest("mcp.tools.call", async (params) => {
@@ -228,10 +283,22 @@ export function startWorker({
 
   peer.onNotification("session.lifecycle.changed", async (params) => {
     await ready;
-    if (service) await service.onLifecycle(params);
     const kind = params?.kind;
-    if (params?.session_id && (kind === "deleted" || kind === "trashed" || kind === "archived")) {
-      connector.revoke(params.session_id);
+    const gone = params?.session_id && (kind === "deleted" || kind === "trashed" || kind === "archived");
+    try {
+      if (service) await service.onLifecycle(params);
+    } catch {
+      log("session lifecycle cleanup failed");
+    } finally {
+      if (gone) {
+        connector.revoke(params.session_id);
+        toolSessions.delete(params.session_id);
+        try {
+          dmReturn?.revoke(params.session_id);
+        } catch {
+          log("revoking reply fallback failed");
+        }
+      }
     }
   });
   peer.onNotification("session.status.changed", () => {});
@@ -259,6 +326,11 @@ export function startWorker({
     } catch {
       /* best effort */
     }
+    try {
+      await dmReturn?.close();
+    } catch {
+      /* best effort */
+    }
     await status?.close();
   };
   input.on?.("close", shutdown);
@@ -275,6 +347,7 @@ export function startWorker({
     getAdaptive: () => adaptive,
     getConnector: () => connector,
     getStatus: () => status,
+    getDMReturn: () => dmReturn,
     shutdown,
   };
 }
