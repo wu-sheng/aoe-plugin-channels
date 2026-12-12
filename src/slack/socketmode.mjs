@@ -44,6 +44,7 @@ export class SocketMode {
     this.maxBackoffMs = maxBackoffMs;
 
     this.handler = () => {};
+    this.interactiveHandler = () => {};
     this.stateHandler = () => {};
     this.connected = false; // true only between a hello and the next close/reconnect/stop
     this.stopped = false;
@@ -55,6 +56,11 @@ export class SocketMode {
   /** @param {(payload:object)=>void} cb receives each events_api `payload`. */
   onEvent(cb) {
     this.handler = cb;
+  }
+
+  /** @param {(payload:object)=>void} cb receives each interactive `payload` (after its ack). */
+  onInteractive(cb) {
+    this.interactiveHandler = cb;
   }
 
   /** @param {(connected:boolean)=>void} cb told when a hello arrives and when that connection ends. */
@@ -194,11 +200,13 @@ export class SocketMode {
       case "interactive": {
         // Ack within Slack's 3s window, before any processing.
         if (msg.envelope_id) this.#ack(msg.envelope_id);
-        if (msg.type === "events_api" && msg.payload) {
+        const handler =
+          msg.type === "events_api" ? this.handler : msg.type === "interactive" ? this.interactiveHandler : null;
+        if (handler && msg.payload && typeof msg.payload === "object") {
           try {
-            this.handler(msg.payload);
+            handler(msg.payload);
           } catch {
-            this.log("socketmode: event handler error");
+            this.log(`socketmode: ${msg.type} handler error`);
           }
         }
         return;

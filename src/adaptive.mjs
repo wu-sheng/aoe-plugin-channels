@@ -20,7 +20,8 @@
 // session, still pending) and only then recorded in storage, immediately
 // before its post (at most once, across restarts). A request that was not
 // attempted is never marked, so a disconnect or a transient read failure only
-// postpones it.
+// postpones it. With native_replies on a private DM, the reminder becomes an
+// interactive card (./native-replies.mjs) when possible.
 
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -445,11 +446,27 @@ export class Adaptive {
         }
         continue;
       }
+      const sessionLabel = this.service.labelFor(ok.sessions, d.sessionId);
+      const kind = d.kind === "approval" ? "approval" : "question";
+      // Opted-in DM: an interactive card instead. Only "fallback" (nothing
+      // posted) falls through to the plain reminder; an uncertain card post
+      // is never followed by a second message.
+      const cards = this.service.nativeReplies;
+      if (cards?.enabled()) {
+        let r;
+        try {
+          r = await cards.post({ sessionId: d.sessionId, nonce: d.nonce, kind, createdAt: d.createdAt }, sessionLabel, route);
+        } catch {
+          r = "uncertain";
+        }
+        if (r !== "fallback") continue;
+        if (!this.#gate(gen, route, st)) continue;
+      }
       try {
         await this.channel.postReminder({
           sessionId: d.sessionId,
-          sessionLabel: this.service.labelFor(ok.sessions, d.sessionId),
-          kind: d.kind === "approval" ? "approval" : "question",
+          sessionLabel,
+          kind,
           waitedMinutes: (ok.now - d.createdAt) / 60_000,
           dashboardUrl: this.config.dashboardUrl || "",
           route,

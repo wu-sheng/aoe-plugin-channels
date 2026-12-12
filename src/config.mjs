@@ -23,6 +23,7 @@ const DEFAULTS = {
   dashboardActivityWindowSeconds: 0, // 0 = adaptive delivery off (v0.2 behavior)
   slackActivityWindowSeconds: 300,
   blockingQuestionTimeoutSeconds: 1800,
+  nativeRepliesPort: 8080,
 };
 const MAX_WINDOW_SECONDS = 86400;
 const MAX_DASHBOARD_WAIT_SECONDS = 3600;
@@ -68,6 +69,11 @@ export function asOrigin(v) {
   } catch {
     return "";
   }
+}
+
+/** A TCP port in 1..65535, else the default. */
+function asPort(v) {
+  return Number.isInteger(v) && v >= 1 && v <= 65535 ? v : DEFAULTS.nativeRepliesPort;
 }
 
 function asStringList(v) {
@@ -133,7 +139,7 @@ export async function loadConfig(host, { env = process.env, loadCredentials, log
       return null;
     }
   };
-  const [teamId, channelId, allowed, ttl, max, wait, webWindow, slackWindow, blockTimeout, url, searchAgent] = await Promise.all([
+  const [teamId, channelId, allowed, ttl, max, wait, webWindow, slackWindow, blockTimeout, url, searchAgent, nativeReplies, nativePort] = await Promise.all([
     get("team_id"),
     get("channel_id"),
     get("allowed_user_ids"),
@@ -145,6 +151,8 @@ export async function loadConfig(host, { env = process.env, loadCredentials, log
     get("blocking_question_timeout_seconds"),
     get("dashboard_url"),
     get("session_search_agent"),
+    get("native_replies"),
+    get("native_replies_port"),
   ]);
 
   return {
@@ -161,5 +169,7 @@ export async function loadConfig(host, { env = process.env, loadCredentials, log
     blockingQuestionTimeoutSeconds: asSeconds(blockTimeout, DEFAULTS.blockingQuestionTimeoutSeconds, 1),
     dashboardUrl: asOrigin(url),
     sessionSearchAgent: asSearchAgent(searchAgent),
+    nativeReplies: nativeReplies === true, // explicit opt in only
+    nativeRepliesPort: asPort(nativePort),
   };
 }

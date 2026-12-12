@@ -47,7 +47,7 @@ The Slack message includes the AoE session title, agent, a short session ID, and
 - **A human thread reply** from an allowed user goes to the session that asked. AoE can resume a stopped session or queue the reply while the agent works.
 - **`reply`** lets the originating session send a follow-up in the same thread. The worker sends only explicit answers. A fallback command is available for older host sessions.
 
-Ordinary chat, progress updates, and transcripts stay out of Slack. With adaptive delivery enabled, the plugin can send a link to an unanswered native choice or approval. It leaves the question text and options in AoE. Tell the agent when to use `ask`. A new top-level Slack message does not start an agent session.
+Ordinary chat, progress updates, and transcripts stay out of Slack. With adaptive delivery enabled, the plugin can remind you about native choices and approvals. You can also [enable answers in a private DM](#native-questions-and-approvals). Tell the agent when to use `ask`. A new top-level Slack message does not start an agent session.
 
 ## Requirements
 
@@ -146,7 +146,28 @@ In shared channels, a top-level message counts as activity only. In the configur
 
 ### Native questions and approvals
 
-The worker checks AoE 1.28's local event metadata for unresolved form questions and approvals in live sessions. It pairs requests and answers by their IDs. The Slack reminder identifies the session and includes a link if `dashboard_url` is configured. Resolve the request **on the dashboard**. A Slack reply to this reminder cannot approve an action. The worker does not send native question text, tools, options or answers to Slack.
+The worker checks AoE 1.28's local event metadata for unresolved form questions and approvals in live sessions. It pairs requests and answers by their IDs. By default Slack gets the session label and a link if you set `dashboard_url`. These reminders can only be answered in AoE. Shared channels always use this mode.
+
+**To answer in a personal DM** with version 0.7.0 or later, enable adaptive delivery, set a `D…` conversation ID, and allow only your own Slack member ID. In [Slack Apps](https://api.slack.com/apps), select your app, enable **Interactivity & Shortcuts → Interactivity** and save. The DM manifest already enables it for new apps. [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/) carries button clicks without a public Request URL.
+
+Add these lines to the same plugin settings table.
+
+```toml
+native_replies = true
+native_replies_port = 8080  # AoE's local HTTP port
+```
+
+When the next eligible request arrives, review the details and use a button or follow the instructions **in that card’s thread**. Earlier reminders stay link-only. You can still answer on the website. Once AoE resolves a request, another click cannot approve a later one.
+
+| What the card asks | How to respond |
+| --- | --- |
+| One-time tool permission | Choose **Allow once** and confirm, or **Deny**. To type instead, send `allow` followed by the six characters on the card, or send `deny`. |
+| A list of answers | Select a button or use the command printed on the card, such as `pick 2`. |
+| Form with a choice, text or multiple fields | Choose a button when offered. To type, send one line per field. For example, `1: 2` selects the second option for field 1. Use `1: 1,3` for multiple selections and `2: my comment` for a text field. |
+
+A reply in a card thread resolves only that request. Continue ordinary chat in the session’s conversation thread. Cards expire after 24 hours and can be evicted earlier when storage fills. If the result is uncertain, check the dashboard before acting again.
+
+**Privacy and permissions** — Enabling this sends supported request details, including tool arguments and question options, to Slack. Treat the DM as a place where you can authorize work on the machine. Slack retention policies apply. Only enable this for workloads you can share there. The worker reads the local daemon’s private `serve.token` and submits decisions to AoE over loopback. Configure the port only for a trusted AoE daemon. Use the dashboard for persistent permissions and requests marked dashboard-only. Incomplete, oversized or potentially sensitive previews can trigger this fallback. Pattern checks can miss secrets or flag harmless text.
 
 The worker checks about every five seconds while configured. It records native reminder IDs before posting to avoid repeats after a restart. Delivery is best effort. A failed post can lose a reminder. Old requests from before a destination change and requests older than twice the blocking timeout or one hour, whichever is longer, are skipped.
 
@@ -195,7 +216,7 @@ Terminal-only sessions receive no tools. The connector requires a Unix host and 
 | `runtime.worker` | Run the worker and store thread associations and recent event IDs |
 | `mcp.serve` | Expose tools through AoE's per-session MCP endpoint |
 | `mcp.rewrite` | Add the connector on supported host launches. This grant gives the hook visibility into the other MCP definitions passed by AoE. |
-| `net` | Connect to Slack's Web API and Socket Mode gateway |
+| `net` | Connect to Slack's Web API and Socket Mode gateway and, for native replies, the local AoE HTTP API |
 | `session.read` | Look up session names and tools and remove associations when a session is archived, trashed, or deleted |
 | `session.message` | Deliver replies. AoE grants access to any session, and the plugin restricts delivery to the session associated with the Slack thread. |
 

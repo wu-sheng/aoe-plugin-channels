@@ -91,6 +91,7 @@ export class ChannelService {
     // sessions.list entry and returning false when the reply tool is missing.
     this.dmReturn = null;
     this.replyToolAvailable = null;
+    this.nativeReplies = null; // NativeReplies (set by the worker): native cards in the bot DM
     this.picker = new Picker(this);
     channel.onHumanReply((reply) => this.#onHumanReply(reply));
   }
@@ -1060,6 +1061,16 @@ export class ChannelService {
     }
     if (!fresh) return; // a Socket Mode retry/redelivery
     if (!this.#dmOk(e)) return; // route changed during the write
+
+    // A typed answer in a native card's thread never reaches the picker or a session.
+    if (e.threadRef && this.nativeReplies) {
+      try {
+        if (await this.nativeReplies.handleThread(e)) return;
+      } catch {
+        this.log("native card reply failed");
+        return;
+      }
+    }
 
     let handled;
     try {

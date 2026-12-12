@@ -52,7 +52,9 @@ settings:
     bot_events:
       # Messages sent to the bot in its DM. No channel events are subscribed.
       - message.im
+  # Buttons on native approval and question cards (native_replies). Socket
+  # Mode carries the clicks, so no request URL is needed.
   interactivity:
-    is_enabled: false
+    is_enabled: true
   org_deploy_enabled: false
   token_rotation_enabled: false

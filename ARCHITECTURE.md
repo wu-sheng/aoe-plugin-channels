@@ -57,10 +57,17 @@ When the worker has no evidence that a session has used its MCP tools, it can in
 | Agent-initiated question links and recent event IDs | `state.v1` | Questions default to 24 hours. Count and byte limits can evict older entries. |
 | Questions waiting for a dashboard reply | `pending.v1` | Includes question text until delivery, cancellation, expiry or failure. |
 | Slack activity and native reminders | `activity.v1` and `native.v1` | Route-specific activity timestamps and bounded reminder metadata. |
+| Native DM cards | `native-cards.v1` | Up to 40 entries and 60,000 bytes. Each binding lasts at most 24 hours. Only routing data, request identifiers, a fingerprint, timestamps and processing state are stored. |
 | Desktop presence | `channels.json` | Written by the desktop. The worker treats reports older than 35 seconds as unknown. |
 | Slack availability | `slack-status.json` | Written by the worker. The desktop checks ownership, permissions, age and worker liveness. |
 
-The two JSON files live in `~/.local/state/remote-dev-desktop/`. The plugin reads the local AoE event database for dashboard activity and native prompts when configured. It uses event metadata for these checks. Native approvals and form choices must be answered in AoE.
+The two JSON files live in `~/.local/state/remote-dev-desktop/`. The plugin reads the local AoE event database for dashboard activity and native prompts when configured. It uses event metadata for these checks. By default native approvals and form choices are answered in AoE.
+
+### Private DM decisions
+
+With [native replies](README.md#native-questions-and-approvals) enabled, the worker can act on an existing AoE request without an agent tool call. The [delivery policy](src/adaptive.mjs) first decides when to notify. Only an eligible personal DM gets an interactive [card](src/slack/native-card.mjs). The worker reads the pending request from the local event database and associates the Slack root message with that exact request.
+
+The [reply controller](src/native-replies.mjs) checks the workspace, destination, member, original message and current pending request before submitting a decision. The [local client](src/native-api.mjs) uses the daemon’s private `serve.token` and calls the session’s approval or elicitation endpoint on `127.0.0.1`. The daemon owns the final decision and consumes the single-use request ID. The worker records an in-progress decision in durable storage before making the HTTP request. A timeout leaves the card closed to retries. A definitive validation error allows a correction in the same thread. No inbound Slack webhook, shell input or simulated keypress is involved.
 
 Archiving, trashing or deleting a session drops its links. Snoozed sessions are hidden from the picker. If a link is missing, open a new thread. No thread is reassigned to a different session. Delivery is best effort. A network failure after a Slack write may leave the outcome unknown, so check the thread before repeating a request.
 

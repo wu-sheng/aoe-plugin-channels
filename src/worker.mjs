@@ -9,6 +9,7 @@ import { CorrelationStore, PendingStore, newQuestionId } from "./store.mjs";
 import { DashboardEvents, eventsDbPath } from "./dashboard.mjs";
 import { ChannelService } from "./core.mjs";
 import { Adaptive } from "./adaptive.mjs";
+import { NativeReplies } from "./native-replies.mjs";
 import { SlackAdapter } from "./slack/adapter.mjs";
 import { loadConfig } from "./config.mjs";
 import { SlackStatus } from "./status.mjs";
@@ -29,6 +30,7 @@ export function startWorker({
   loadCredentials,
   presencePath, // desktop state file; ~/.local/state/remote-dev-desktop/channels.json otherwise
   readNative, // test hook; ./native.mjs is loaded lazily otherwise
+  nativeModules, // test hook: { api, card }; ./native-api.mjs and ./slack/native-card.mjs otherwise
   // Slack status file for the desktop. Off unless given: only the production
   // entrypoint passes the real path, tests pass a temporary one.
   statusPath,
@@ -140,6 +142,8 @@ export function startWorker({
           blockingQuestionTimeoutSeconds: cfg.blockingQuestionTimeoutSeconds,
           dashboardUrl: cfg.dashboardUrl,
           sessionSearchAgent: cfg.sessionSearchAgent ?? "",
+          nativeReplies: cfg.nativeReplies === true,
+          nativeRepliesPort: cfg.nativeRepliesPort,
         },
         log,
         newId: newQuestionId,
@@ -158,6 +162,11 @@ export function startWorker({
         log,
         statePath: presencePath,
         readNative,
+      });
+      const cards = new NativeReplies({ host, channel: adapter, service, dashboard, now, log, modules: nativeModules });
+      service.nativeReplies = cards;
+      adapter.onNativeAction?.((e) => {
+        if (!stopping) void cards.handleAction(e).catch(() => log("native card action failed"));
       });
       dmReturn = await loadDMReturn();
       service.dmReturn = dmReturn;
@@ -185,6 +194,8 @@ export function startWorker({
       service.config.blockingQuestionTimeoutSeconds = cfg.blockingQuestionTimeoutSeconds;
       service.config.dashboardUrl = cfg.dashboardUrl;
       service.config.sessionSearchAgent = cfg.sessionSearchAgent ?? "";
+      service.config.nativeReplies = cfg.nativeReplies === true;
+      service.config.nativeRepliesPort = cfg.nativeRepliesPort;
     }
     // Reconcile the connection with the resolved configuration. Re-verify (and
     // reconnect) when the workspace or tokens change, so posting is only ever

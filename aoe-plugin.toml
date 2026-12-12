@@ -1,6 +1,6 @@
 id = "ws.remotedev.aoe.channels"
 name = "AoE Channels"
-version = "0.6.0"
+version = "0.7.0"
 api_version = 26
 aoe_version = ">=1.28.0, <2.0.0"
 description = "Ask a human in Slack from inside an AoE session, and route their reply back to that exact session. Explicit MCP ask/reply tools with an optional delay that checks local dashboard event metadata. Post to a channel, or to a bot DM where top-level commands list, search and pick sessions and thread replies reach the bound session."
@@ -112,6 +112,22 @@ label = "DM session search agent"
 description = "Empty (default) searches DM sessions locally only: title, agent and ID prefix, then a small fuzzy match. Set to \"claude\" to also let Claude suggest sessions for indirect terms. Claude then sees the query and numbered session titles, agent names and statuses only, never session IDs, and each search may use your Claude quota. If Claude fails or times out, the local search (including fuzzy matching) is used. Any other value is ignored."
 type = "string"
 default = ""
+
+[[settings]]
+key = "native_replies"
+label = "Answer native approvals and questions in the Slack DM"
+description = "Off by default. Needs adaptive delivery, a private bot DM (D...) and exactly one allowed user. Due AoE approvals and form questions are posted as cards with buttons, and a typed reply in a card's thread answers it. Sends request details (tool arguments, question options) to Slack. Decisions go to the local AoE API with the daemon's serve token."
+type = "bool"
+default = false
+
+[[settings]]
+key = "native_replies_port"
+label = "Local AoE HTTP port for native replies"
+description = "Loopback port of this AoE daemon's HTTP API (aoe serve). Only change it for a trusted local daemon."
+type = "integer"
+default = 8080
+min = 1
+max = 65535
 
 [runtime]
 kind = "command"

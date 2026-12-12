@@ -12,6 +12,11 @@ import { escapeMrkdwn } from "./escape.mjs";
 
 const DEFAULT_BASE = "https://slack.com/api";
 const API_TIMEOUT_MS = 10000;
+// Native card buttons: action_id "native:<24 hex key>:<decimal index>" and a simple value.
+const NATIVE_ACTION_RE = /^native:([0-9a-f]{24}):(0|[1-9][0-9]{0,3})$/;
+const NATIVE_VALUE_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const SLACK_TS_RE = /^[0-9]{1,12}\.[0-9]{1,9}$/;
+const NATIVE_UPDATE_MAX = 2900;
 
 export class SlackAdapter {
   /**
@@ -48,9 +53,11 @@ export class SlackAdapter {
     this.wsFactory = wsFactory;
 
     this.botUserId = null;
+    this.botId = null;
     this.authVerified = false; // posting is refused until this is true.
     this.replyHandler = () => {};
     this.activityHandler = null;
+    this.nativeActionHandler = null;
     this.connectionHandler = () => {};
     this.socket = null;
   }
@@ -85,6 +92,15 @@ export class SlackAdapter {
   }
 
   /**
+   * cb({teamId,channelId,userId,threadRef,key,value}): one validated native
+   * card button click (threadRef is the card's message ts). Never routed to
+   * the ordinary reply handler; the controller checks key and value.
+   */
+  onNativeAction(cb) {
+    this.nativeActionHandler = cb;
+  }
+
+  /**
    * Verify the bot token belongs to the configured workspace, then open the
    * Socket Mode connection. Fail closed: on any failure or workspace mismatch
    * `authVerified` stays false and the adapter will not post.
@@ -110,6 +126,7 @@ export class SlackAdapter {
       return false;
     }
     this.botUserId = auth.user_id || null;
+    this.botId = auth.bot_id || null;
     this.authVerified = true;
 
     this.socket = new SocketMode({
@@ -121,6 +138,9 @@ export class SlackAdapter {
     });
     const socket = this.socket;
     this.socket.onEvent((payload) => this.#handleEvent(payload));
+    this.socket.onInteractive((payload) => {
+      if (this.socket === socket) this.#handleInteractive(payload);
+    });
     this.socket.onState(() => {
       if (this.socket === socket) this.connectionHandler();
     });
@@ -176,6 +196,87 @@ export class SlackAdapter {
       eventId: payload.event_id || `${event.channel}:${event.ts}`,
       teamId: payload.team_id,
       channelId: event.channel,
+    });
+  }
+
+  /**
+   * Validate a block_actions payload from a native card in our DM. Fail closed:
+   * anything but one button click by the single allowed human, in the
+   * connected workspace and configured DM, on a top-level message the bot
+   * posted, is dropped. response_url and other payload URLs are never used.
+   */
+  #handleInteractive(p) {
+    if (!this.nativeActionHandler || !p || p.type !== "block_actions") return;
+    if (p.is_enterprise_install || p.view) return;
+    const teamId = p.team?.id;
+    const userId = p.user?.id;
+    if (p.user?.team_id !== undefined && p.user.team_id !== teamId) return;
+    const c = p.container;
+    if (!c || c.type !== "message" || c.is_ephemeral) return;
+    const channelId = c.channel_id;
+    if (p.channel?.id !== channelId) return;
+    if (!this.nativeAllowed({ teamId, channelId, userId })) return;
+    if (userId === this.botUserId) return;
+
+    const m = p.message;
+    if (!m || !this.botUserId || m.user !== this.botUserId) return;
+    if (this.botId && m.bot_id !== this.botId) return;
+    const threadRef = c.message_ts;
+    if (typeof threadRef !== "string" || !SLACK_TS_RE.test(threadRef) || m.ts !== threadRef) return;
+    if (m.thread_ts !== undefined && m.thread_ts !== threadRef) return; // cards are top-level
+
+    if (!Array.isArray(p.actions) || p.actions.length !== 1) return;
+    const a = p.actions[0];
+    if (!a || a.type !== "button" || typeof a.action_id !== "string") return;
+    const match = NATIVE_ACTION_RE.exec(a.action_id);
+    if (!match || typeof a.value !== "string" || !NATIVE_VALUE_RE.test(a.value)) return;
+
+    const event = { teamId, channelId, userId, threadRef, key: match[1], value: a.value };
+    try {
+      Promise.resolve(this.nativeActionHandler(event)).catch(() => this.log("native action handler failed"));
+    } catch {
+      this.log("native action handler failed");
+    }
+  }
+
+  /** dmAllowed, and the allow-list holds exactly this one user: native cards are single-user only. */
+  nativeAllowed(e) {
+    return this.allowedUsers.size === 1 && this.dmAllowed(e);
+  }
+
+  /** Post a native card (text and blocks built by native-card.mjs) top-level in the DM. */
+  async postNative({ teamId, channelId, userId, text, blocks }) {
+    this.#requireVerified();
+    if (!this.nativeAllowed({ teamId, channelId, userId })) {
+      throw new Error("Slack native route not allowed; refusing to post");
+    }
+    if (typeof text !== "string" || !text || !Array.isArray(blocks) || blocks.length === 0) {
+      throw new Error("invalid native card");
+    }
+    const res = await this.#api("chat.postMessage", {
+      channel: this.channelId,
+      text,
+      blocks,
+      unfurl_links: false,
+      unfurl_media: false,
+    });
+    if (typeof res.ts !== "string" || !SLACK_TS_RE.test(res.ts)) throw new Error("chat.postMessage: no ts");
+    return { threadRef: res.ts };
+  }
+
+  /** Replace a native card with escaped plain text, removing its buttons. */
+  async updateNative({ teamId, channelId, userId, threadRef, text }) {
+    this.#requireVerified();
+    if (!this.nativeAllowed({ teamId, channelId, userId })) {
+      throw new Error("Slack native route not allowed; refusing to update");
+    }
+    if (typeof threadRef !== "string" || !SLACK_TS_RE.test(threadRef)) throw new Error("invalid native card ref");
+    const body = escapeMrkdwn(text).slice(0, NATIVE_UPDATE_MAX).replace(/&[a-z]*$/, "") || "Resolved.";
+    await this.#api("chat.update", {
+      channel: this.channelId,
+      ts: threadRef,
+      text: body,
+      blocks: [{ type: "section", text: { type: "mrkdwn", text: body } }],
     });
   }
 
