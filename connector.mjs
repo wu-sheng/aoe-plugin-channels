@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 export const PREFIX = 'ws_remotedev_aoe_channels';
 export const NATIVE_AGENTS = new Set(['claude', 'claude-code']);
 export const SCRIPT_PATH = fileURLToPath(import.meta.url);
-export const VERSION = '0.4.0';
+export const VERSION = '0.5.0';
 export const DISCONNECTED_TEXT =
   'AoE Channels is not connected to this session. The AoE daemon or the plugin worker ' +
   'restarted, or the session was relaunched, archived or trashed. Restart the session to reconnect.';

@@ -50,6 +50,12 @@ export function shortestUniqueId(id, allIds) {
 }
 
 class SlackDownError extends Error {}
+class RouteChangedError extends Error {}
+
+const ROUTE_CHANGED_ASK =
+  "The plugin's Slack route (workspace or channel) changed while this question was being prepared, so it was " +
+  "NOT posted or recorded anywhere. Call `ask` again to post it to the current route, or ask the user directly " +
+  "in your chat response.";
 
 export class ChannelService {
   /**
@@ -101,6 +107,21 @@ export class ChannelService {
   /** Adaptive delivery is on and Slack is disconnected: notify nothing. undefined counts as connected. */
   #slackDown() {
     return this.#adaptiveOn() && this.channel.connected === false;
+  }
+
+  /** The route (team + channel) the adapter posts to right now. */
+  #route() {
+    return { teamId: this.channel.teamId, channelId: this.channel.channelId };
+  }
+
+  /** Synchronous: still configured and still on exactly this route. */
+  #routeIs(route) {
+    return (
+      !!route &&
+      this.channel.isConfigured() &&
+      route.teamId === this.channel.teamId &&
+      route.channelId === this.channel.channelId
+    );
   }
 
   #downResult(name) {
@@ -227,6 +248,7 @@ export class ChannelService {
       return textResult(`Unknown tool ${name}.`, true);
     } catch (err) {
       if (err instanceof SlackDownError) return this.#downResult(name);
+      if (err instanceof RouteChangedError) return textResult(ROUTE_CHANGED_ASK, true);
       // Never surface raw channel/API error text to the agent.
       this.log(`tool ${name} failed`);
       return textResult(`The ${name} request could not be completed. Check the plugin worker log.`, true);
@@ -262,6 +284,9 @@ export class ChannelService {
   }
 
   async #ask(sessionId, args) {
+    // Snapshot the destination before any await: a new question is only ever
+    // posted or held for the route that was current when ask was called.
+    const route = this.#route();
     const question = typeof args.question === "string" ? args.question.trim() : "";
     if (!question) return textResult("`question` is required and must be a non-empty string.", true);
     // A follow-up in an existing DM-route thread. Present at all (even empty)
@@ -278,10 +303,10 @@ export class ChannelService {
         true,
       );
     }
-    if (this.#adaptiveOn()) return this.#askAdaptive(sessionId, question, args.blocking === true);
-    if (this.#waitSeconds() > 0) return this.#askDashboardFirst(sessionId, question);
+    if (this.#adaptiveOn()) return this.#askAdaptive(sessionId, question, args.blocking === true, route);
+    if (this.#waitSeconds() > 0) return this.#askDashboardFirst(sessionId, question, null, route);
     const questionId = this.newId();
-    await this.#postNow(sessionId, questionId, question);
+    await this.#postNow(sessionId, questionId, question, route);
     return textResult(this.#postedText(questionId));
   }
 
@@ -294,14 +319,20 @@ export class ChannelService {
     );
   }
 
-  /** Post to the current route and record the correlation (v0.1 behavior). */
-  async #postNow(sessionId, questionId, question) {
+  /**
+   * Post to `route` (snapshotted at ask time) and record the correlation
+   * (v0.1 behavior). Throws RouteChangedError, posting nothing, if the
+   * adapter's route is no longer `route` once the label lookup is done.
+   */
+  async #postNow(sessionId, questionId, question, route) {
     const sessionLabel = await this.#sessionLabel(sessionId);
     // Stamp the record with the route it was posted in, so a later config
     // change cannot route a reply into or out of this thread.
-    const teamId = this.channel.teamId;
-    const channelId = this.channel.channelId;
+    const { teamId, channelId } = route;
     if (this.#slackDown()) throw new SlackDownError(); // disconnected during the awaits above
+    // postQuestion posts to the adapter's current route, read synchronously
+    // on entry: no await between this check and that call.
+    if (!this.#routeIs(route)) throw new RouteChangedError();
     const { threadRef } = await this.channel.postQuestion({ sessionId, questionId, text: question, sessionLabel });
     await this.store.addQuestion({
       questionId,
@@ -331,24 +362,27 @@ export class ChannelService {
   // when (if ever) it is posted, always rechecking for a dashboard answer in
   // this session first.
 
-  async #askAdaptive(sessionId, question, blocking) {
+  async #askAdaptive(sessionId, question, blocking, route) {
     let policy;
     try {
       policy = await this.adaptive.policy();
     } catch {
       policy = "wait";
     }
+    if (!this.#routeIs(route)) return textResult(ROUTE_CHANGED_ASK, true); // changed during the policy read
     if (policy !== "immediate") {
-      return this.#askDashboardFirst(sessionId, question, { blocking, strong: policy === "strong" });
+      return this.#askDashboardFirst(sessionId, question, { blocking, strong: policy === "strong" }, route);
     }
     const outcome = await this.pending.transact((items) => {
       if (this.#slackDown()) return { down: true }; // recheck after the policy read: keep the earlier hold
+      if (!this.#routeIs(route)) return { route: true }; // keep the earlier hold; onRouteChanged settles it
       const existing = Object.keys(items).find((id) => items[id]?.session_id === sessionId) ?? null;
       if (existing && items[existing].posting_at) return { busy: existing };
       if (existing) delete items[existing];
       return { superseded: existing };
     });
     if (outcome.down) return this.#downResult(TOOL_ASK);
+    if (outcome.route) return textResult(ROUTE_CHANGED_ASK, true);
     if (outcome.busy) {
       return textResult(
         `Your previous question ${outcome.busy} is being posted to Slack right now. ` +
@@ -358,7 +392,7 @@ export class ChannelService {
     }
     if (outcome.superseded) this.#clearTimer(outcome.superseded);
     const questionId = this.newId();
-    await this.#postNow(sessionId, questionId, question);
+    await this.#postNow(sessionId, questionId, question, route);
     const lead = outcome.superseded
       ? `Your earlier question ${outcome.superseded} was withdrawn before reaching Slack; this one replaces it.\n`
       : "";
@@ -403,7 +437,7 @@ export class ChannelService {
     for (const id of ids) this.#schedule(id);
   }
 
-  async #askDashboardFirst(sessionId, question, adaptive = null) {
+  async #askDashboardFirst(sessionId, question, adaptive, route) {
     const wait = this.#waitSeconds();
     // Every failure below is an error for the agent: nothing is posted to
     // Slack early, and an earlier pending ask of this session stays as it was.
@@ -419,6 +453,7 @@ export class ChannelService {
     let decision;
     try {
       decision = await this.pending.transact(async (items) => {
+        if (!this.#routeIs(route)) return { kind: "route" }; // changed while waiting for the lock
         const existing = Object.keys(items).find((id) => items[id]?.session_id === sessionId) ?? null;
         if (existing) {
           const rec = items[existing];
@@ -430,6 +465,7 @@ export class ChannelService {
         }
         const baseline = await this.dashboard.baseline(sessionId);
         if (baseline === null) return { kind: "unavailable" }; // no change: the earlier ask survives
+        if (!this.#routeIs(route)) return { kind: "route" }; // changed during the baseline read: no change
         // One pending ask per session: the newer one replaces it. If the new
         // state cannot be stored the transaction rolls back, restoring it.
         if (existing) delete items[existing];
@@ -437,8 +473,8 @@ export class ChannelService {
         const t = this.now();
         items[id] = {
           session_id: sessionId,
-          team_id: this.channel.teamId,
-          channel_id: this.channel.channelId,
+          team_id: route.teamId,
+          channel_id: route.channelId,
           question,
           created_at: t,
           deadline: t + wait * 1000,
@@ -460,6 +496,7 @@ export class ChannelService {
       );
     }
 
+    if (decision.kind === "route") return textResult(ROUTE_CHANGED_ASK, true);
     if (decision.kind === "busy") {
       return textResult(
         `Your previous question ${decision.id} is being posted to Slack right now. ` +
@@ -480,6 +517,15 @@ export class ChannelService {
     const id = decision.id;
     const superseded = decision.superseded ?? null;
     if (superseded) this.#clearTimer(superseded);
+    if (decision.kind === "new" && !this.#routeIs(route)) {
+      // The route changed right after the hold was stored. Withdraw it here
+      // (onRouteChanged would cancel it anyway) and say so once.
+      await this.pending
+        .transact((items) => void (items[id] && !items[id].posting_at && delete items[id]))
+        .catch(() => this.log("withdrawing held question failed"));
+      this.#clearTimer(id);
+      return textResult(ROUTE_CHANGED_ASK, true);
+    }
     const lead = superseded
       ? `Your earlier question ${superseded} was withdrawn before reaching Slack; this one replaces it.\n`
       : "";
@@ -662,6 +708,27 @@ export class ChannelService {
       return;
     }
 
+    // Final synchronous check: the transaction above resolved a microtask ago,
+    // and postQuestion posts to whatever route the adapter has right now.
+    const pendingRoute = { teamId: rec.team_id, channelId: rec.channel_id };
+    if (!this.#routeIs(pendingRoute) || this.#slackDown()) {
+      const down = this.#routeIs(pendingRoute);
+      await this.pending
+        .transact((items) => {
+          const cur = items[id];
+          if (!cur || cur.posting_at !== rec.posting_at) return;
+          if (down) delete cur.posting_at; // nothing was sent: keep holding for after reconnect
+          else delete items[id];
+        })
+        .catch(() => this.log("settling held question failed"));
+      if (!down) {
+        await this.#notice(
+          sessionId,
+          `Question ${id} was not posted to Slack because the plugin's Slack route changed. Ask again if you still need an answer.`,
+        );
+      }
+      return;
+    }
     let threadRef;
     try {
       ({ threadRef } = await this.channel.postQuestion({
@@ -842,12 +909,15 @@ export class ChannelService {
     }
     // The thread lives in the team + channel the question was posted in. If the
     // plugin was reconfigured since, that thread is no longer reachable here.
-    if (rec.team_id !== this.channel.teamId || rec.channel_id !== this.channel.channelId) {
-      return textResult(
-        `Question ${questionId} was posted in a channel the plugin is no longer configured for; cannot reply.`,
+    const threadRoute = { teamId: rec.team_id, channelId: rec.channel_id };
+    const staleRoute = () =>
+      textResult(
+        `Question ${questionId} was posted in a channel the plugin is no longer configured for; cannot reply. ` +
+          "Nothing was posted. Call `ask` without question_id to start a new thread in the current route, " +
+          "or answer the user in your chat response.",
         true,
       );
-    }
+    if (!this.#routeIs(threadRoute)) return staleRoute();
     if (rec.dm_user_id) {
       // A DM conversation: the bound user must still be allowed, the DM route
       // live and the session deliverable right now (all may have changed).
@@ -874,6 +944,8 @@ export class ChannelService {
       if (!this.#dmOk(dmRoute)) return dmRefused; // route changed while listing
     }
     if (this.#slackDown()) return this.#downResult(name);
+    // Recheck after every await above, with none between this and the post.
+    if (!this.#routeIs(threadRoute)) return staleRoute();
     await this.channel.postReply({ channelId: rec.channel_id, threadRef: rec.thread_ref, text: message });
     return null;
   }
@@ -1043,6 +1115,7 @@ export class ChannelService {
       return;
     }
     if (!this.#dmOk(e)) return; // route changed while listing: no effects
+    if (!(await this.#dmLinkHolds(e, rec))) return;
     const label = this.#labelFrom(sessions, rec.session_id);
     const intro = rec.dm_user_id
       ? `[AoE Channels] Slack user ${e.userId} sent you a direct message (conversation question_id=${qid}):`
@@ -1068,8 +1141,8 @@ export class ChannelService {
         this.#cancelFallback(fallback);
         fallback = null;
       }
-      if (!this.#dmOk(e)) {
-        this.#cancelFallback(fallback); // route changed while issuing: no effects
+      if (!this.#dmOk(e) || !(await this.#dmLinkHolds(e, rec))) {
+        this.#cancelFallback(fallback); // route or link changed while issuing: no effects
         return;
       }
       if (fallback) {
@@ -1101,6 +1174,40 @@ export class ChannelService {
     else receipt = `Handed to AoE for ${who}.`;
     if (res?.revived === true) receipt += " The session was resumed to receive it.";
     await this.#dmFeedback(e, receipt, rec.thread_ref || e.threadRef);
+  }
+
+  /**
+   * After an await in #deliverDM: the event's route is still the configured
+   * DM route, `rec` is bound to that route, and the thread is still linked to
+   * the same question and session (a lifecycle event may have dropped it).
+   * On a dropped link the user is told nothing was delivered. Ends with a
+   * synchronous route check, so a caller can act with no await in between.
+   */
+  async #dmLinkHolds(e, rec) {
+    const sameRoute = () =>
+      this.#dmOk(e) && this.#routeIs({ teamId: rec.team_id, channelId: rec.channel_id }) &&
+      rec.team_id === e.teamId && rec.channel_id === e.channelId;
+    if (!sameRoute()) return false;
+    let cur;
+    try {
+      cur = await this.store.findByThreadRef(e.threadRef, { teamId: e.teamId, channelId: e.channelId });
+    } catch {
+      cur = undefined;
+    }
+    if (cur === undefined) {
+      this.log("direct-message thread recheck failed");
+      await this.#dmFeedback(e, "AoE Channels could not look up this thread right now. Nothing was delivered. Try again.");
+      return false;
+    }
+    if (!cur || cur.questionId !== rec.questionId || cur.session_id !== rec.session_id) {
+      await this.#dmFeedback(
+        e,
+        "This thread is no longer linked to a session (the session was archived, trashed or deleted, or the link " +
+          "expired). Nothing was delivered. Send `sessions` as a new message to pick a session.",
+      );
+      return false;
+    }
+    return sameRoute();
   }
 
   /** Live (see #isLive) and not snoozed: a DM may be delivered to it. */

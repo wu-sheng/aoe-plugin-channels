@@ -15,7 +15,11 @@
 // One non-overlapping poll loop runs only while the feature is enabled and
 // Slack is configured. Each tick re-evaluates held questions (via the
 // service) and sends at most ONE plain reminder per still-blocked native
-// request, recorded in storage before posting (at most once, across restarts).
+// request. Each due request is revalidated on its own (route, connection,
+// session, still pending) and only then recorded in storage, immediately
+// before its post (at most once, across restarts). A request that was not
+// attempted is never marked, so a disconnect or a transient read failure only
+// postpones it.
 
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -94,6 +98,7 @@ export class Adaptive {
     this.native = null;
     this.gen = 0; // bumped on route change: in-flight reminders for the old route are dropped
     this.loaded = null;
+    this.nativeDirty = false; // in-memory reminder state differs from storage: write it next tick
     this.timer = null;
     this.running = null;
     this.again = false;
@@ -140,8 +145,12 @@ export class Adaptive {
 
   async #load() {
     this.loaded ??= (async () => {
-      const a = await this.host.storageGet(ACTIVITY_KEY).catch(() => null);
+      // Route and generation are fixed for this load: a route change while it
+      // is in flight discards its results (sync starts a fresh load).
+      const gen = this.gen;
       const r = this.#route();
+      const a = await this.host.storageGet(ACTIVITY_KEY).catch(() => null);
+      if (gen !== this.gen) return;
       if (a && a.team_id === r.team && a.channel_id === r.channel && Number.isFinite(a.at)) {
         this.slackAt = Math.max(this.slackAt, a.at);
       }
@@ -149,12 +158,14 @@ export class Adaptive {
       try {
         n = await this.host.storageGet(NATIVE_KEY);
       } catch {
+        if (gen !== this.gen) return;
         // Unknown is not empty: no reminders until state reads back.
         this.native = null;
         this.loaded = null;
         this.log("reading reminder state failed; reminders paused");
         return;
       }
+      if (gen !== this.gen) return;
       const obj = (v) => (v && typeof v === "object" ? v : {});
       const st = { team_id: r.team, channel_id: r.channel, floor: Number(n?.floor) || 0, sent: obj(n?.sent), seen: obj(n?.seen) };
       if (n && (n.team_id !== r.team || n.channel_id !== r.channel)) {
@@ -162,6 +173,7 @@ export class Adaptive {
         Object.assign(st, { floor: this.now(), sent: {}, seen: {} });
       }
       this.native = st;
+      this.nativeDirty = false;
     })();
     return this.loaded;
   }
@@ -228,11 +240,14 @@ export class Adaptive {
   noteSlack(tsMs) {
     if (!this.active) return;
     const at = Math.min(tsMs, this.now());
+    // The adapter filtered this event against the route current right now.
+    const gen = this.gen;
+    const r = this.#route();
     (async () => {
       await this.#load();
+      if (!this.#sameRoute(gen, r)) return; // route changed meanwhile: old-route activity
       if (!(at > this.slackAt)) return; // duplicate or delayed event
       this.slackAt = at;
-      const r = this.#route();
       await this.host.storageSet(ACTIVITY_KEY, { team_id: r.team, channel_id: r.channel, at }).catch(() => {
         this.log("storing Slack activity failed");
       });
@@ -280,12 +295,34 @@ export class Adaptive {
     return (await this.#observe()).policy;
   }
 
+  #sameRoute(gen, route) {
+    const r = this.#route();
+    return gen === this.gen && r.team === route.team && r.channel === route.channel;
+  }
+
   async #tick() {
     if (!this.enabled()) return;
     if (this.slackDown()) return; // no polling, no reminders, holds untouched until reconnect
+    const gen = this.gen;
+    const route = this.#route();
     const obs = await this.#observe();
+    // Observed under an older route: its policy and reminder state are stale. The next tick redoes it.
+    if (!this.#sameRoute(gen, route)) return;
     await this.service.evaluateHeld(obs.policy);
-    if (this.native && obs.native && obs.sessions && Array.isArray(obs.native.pending)) await this.#remind(obs);
+    if (!this.#sameRoute(gen, route)) return;
+    const st = this.native;
+    if (st && obs.native && obs.sessions && Array.isArray(obs.native.pending)) await this.#remind(obs, gen, route, st);
+  }
+
+  /** Persist reminder state for (gen, route) only; never write an old route's state over a new one. */
+  async #save(gen, route, st) {
+    if (!this.#sameRoute(gen, route) || this.native !== st) return false;
+    try {
+      await this.host.storageSet(NATIVE_KEY, st);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   #key(sessionId, nonce) {
@@ -293,29 +330,29 @@ export class Adaptive {
   }
 
   /** Still the same route, generation and enabled; this session still live and this nonce still pending. */
-  async #stillDue(gen, route, d) {
-    if (gen !== this.gen || !this.enabled() || this.slackDown()) return null;
-    const r = this.#route();
-    if (r.team !== route.team || r.channel !== route.channel) return null;
+  async #stillDue(gen, route, st, d) {
+    if (!this.#gate(gen, route, st)) return null;
     const sessions = await this.host.sessionsList().catch(() => null);
     if (!sessions?.some((s) => String(s.id) === d.sessionId && this.service.isLive(s))) return null;
     const read = await this.#reader();
     const now = this.now();
     const n = read ? await read(this.dashboard.path, [d.sessionId], now).catch(() => null) : null;
     if (!n?.pending?.some((p) => p && p.sessionId === d.sessionId && p.nonce === d.nonce)) return null;
-    if (gen !== this.gen || !this.enabled() || this.slackDown()) return null;
+    if (!this.#gate(gen, route, st)) return null;
     return { sessions, now };
   }
 
-  async #remind({ t, policy, sessions, native }) {
-    const gen = this.gen;
-    const route = this.#route();
+  /** Same route, generation and state; enabled and connected. */
+  #gate(gen, route, st) {
+    return this.#sameRoute(gen, route) && this.native === st && this.enabled() && !this.slackDown();
+  }
+
+  async #remind({ t, policy, sessions, native }, gen, route, st) {
     const waitMs = this.config.dashboardWaitSeconds * 1000;
     const blockMs = this.config.blockingQuestionTimeoutSeconds * 1000;
     const ancientMs = Math.max(2 * blockMs, 3_600_000);
     const live = new Set(sessions.filter((s) => this.service.isLive(s)).map((s) => String(s.id)));
-    const st = this.native;
-    let changed = false;
+    let changed = this.nativeDirty === true; // an earlier write failed: retry it
     const current = new Set();
     const due = [];
     const items = native.pending.filter((i) => i && typeof i.nonce === "string" && i.nonce);
@@ -343,34 +380,43 @@ export class Adaptive {
     // Bound state: forget requests no longer pending, and old sent markers.
     for (const k of Object.keys(st.seen)) if (!current.has(k)) (delete st.seen[k], (changed = true));
     for (const [k, at] of Object.entries(st.sent)) if (t - at > ancientMs) (delete st.sent[k], (changed = true));
-    for (const d of due) {
-      st.sent[d.k] = d.createdAt;
-      delete st.seen[d.k];
-    }
-    const sentKeys = Object.keys(st.sent);
-    if (sentKeys.length > NATIVE_MAX) {
-      sentKeys.sort((a, b) => st.sent[a] - st.sent[b]);
-      // Evicted markers may still be pending: the floor keeps them from firing again.
-      for (const k of sentKeys.slice(0, sentKeys.length - NATIVE_MAX)) {
-        st.floor = Math.max(st.floor, st.sent[k]);
-        delete st.sent[k];
-      }
-    }
-    if (due.length) changed = true;
+    this.#evict(st);
     if (changed) {
-      try {
-        await this.host.storageSet(NATIVE_KEY, st);
-      } catch {
-        // Not recorded means it could be sent twice later: send nothing now.
+      if (!(await this.#save(gen, route, st))) {
+        // Unrecorded seen state could shorten a deadline after a restart: send nothing now.
+        if (this.native === st) this.nativeDirty = true;
         this.log("storing reminder state failed; reminders skipped");
-        for (const d of due) delete st.sent[d.k];
         return;
       }
+      this.nativeDirty = false;
     }
     for (const d of due) {
-      // Revalidate each one: earlier awaits (storage, slow posts) may have outlived the route or request.
-      const ok = await this.#stillDue(gen, route, d);
+      // Fresh per-item validation: earlier awaits (storage, slow posts) may have
+      // outlived the connection, route or request. Not due now = untouched, retried later.
+      const ok = await this.#stillDue(gen, route, st, d);
       if (!ok) continue;
+      if (d.k in st.sent) continue;
+      const snap = { sent: { ...st.sent }, seen: { ...st.seen }, floor: st.floor };
+      const undo = () => Object.assign(st, snap);
+      st.sent[d.k] = d.createdAt;
+      delete st.seen[d.k];
+      this.#evict(st);
+      // Recorded before the post: an ambiguous post failure is never retried.
+      if (!(await this.#save(gen, route, st))) {
+        if (this.native === st) undo();
+        this.log("storing reminder state failed; reminders skipped");
+        return;
+      }
+      if (!this.#gate(gen, route, st)) {
+        // Disconnected or rerouted during the write: undo, so it is attempted later.
+        // Under an old route the state is discarded anyway (the new route's floor covers it).
+        if (this.native === st) {
+          undo();
+          // Nothing was posted. Until the undo is stored the marker stands, so a restart skips it (at most once).
+          if (!(await this.#save(gen, route, st)) && this.native === st) this.nativeDirty = true;
+        }
+        continue;
+      }
       try {
         await this.channel.postReminder({
           sessionId: d.sessionId,
@@ -382,6 +428,18 @@ export class Adaptive {
         });
       } catch {
         this.log("posting reminder failed; not retried");
+      }
+    }
+  }
+
+  #evict(st) {
+    const sentKeys = Object.keys(st.sent);
+    if (sentKeys.length > NATIVE_MAX) {
+      sentKeys.sort((a, b) => st.sent[a] - st.sent[b]);
+      // Evicted markers may still be pending: the floor keeps them from firing again.
+      for (const k of sentKeys.slice(0, sentKeys.length - NATIVE_MAX)) {
+        st.floor = Math.max(st.floor, st.sent[k]);
+        delete st.sent[k];
       }
     }
   }

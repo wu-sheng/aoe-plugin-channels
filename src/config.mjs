@@ -51,6 +51,11 @@ function asSeconds(v, fallback, min = 0) {
   return Math.min(n, MAX_WINDOW_SECONDS);
 }
 
+/** The only supported search agent is "claude"; anything else is "" (off). Never a command. */
+export function asSearchAgent(v) {
+  return asString(v).toLowerCase() === "claude" ? "claude" : "";
+}
+
 /** An https origin (no path, query, fragment or credentials), else "". */
 export function asOrigin(v) {
   const s = asString(v);
@@ -128,7 +133,7 @@ export async function loadConfig(host, { env = process.env, loadCredentials, log
       return null;
     }
   };
-  const [teamId, channelId, allowed, ttl, max, wait, webWindow, slackWindow, blockTimeout, url] = await Promise.all([
+  const [teamId, channelId, allowed, ttl, max, wait, webWindow, slackWindow, blockTimeout, url, searchAgent] = await Promise.all([
     get("team_id"),
     get("channel_id"),
     get("allowed_user_ids"),
@@ -139,6 +144,7 @@ export async function loadConfig(host, { env = process.env, loadCredentials, log
     get("slack_activity_window_seconds"),
     get("blocking_question_timeout_seconds"),
     get("dashboard_url"),
+    get("session_search_agent"),
   ]);
 
   return {
@@ -154,5 +160,6 @@ export async function loadConfig(host, { env = process.env, loadCredentials, log
     slackActivityWindowSeconds: asSeconds(slackWindow, DEFAULTS.slackActivityWindowSeconds),
     blockingQuestionTimeoutSeconds: asSeconds(blockTimeout, DEFAULTS.blockingQuestionTimeoutSeconds, 1),
     dashboardUrl: asOrigin(url),
+    sessionSearchAgent: asSearchAgent(searchAgent),
   };
 }

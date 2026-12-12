@@ -131,6 +131,7 @@ export function startWorker({
           slackActivityWindowSeconds: cfg.slackActivityWindowSeconds,
           blockingQuestionTimeoutSeconds: cfg.blockingQuestionTimeoutSeconds,
           dashboardUrl: cfg.dashboardUrl,
+          sessionSearchAgent: cfg.sessionSearchAgent ?? "",
         },
         log,
         newId: newQuestionId,
@@ -175,6 +176,7 @@ export function startWorker({
       service.config.slackActivityWindowSeconds = cfg.slackActivityWindowSeconds;
       service.config.blockingQuestionTimeoutSeconds = cfg.blockingQuestionTimeoutSeconds;
       service.config.dashboardUrl = cfg.dashboardUrl;
+      service.config.sessionSearchAgent = cfg.sessionSearchAgent ?? "";
     }
     // Reconcile the connection with the resolved configuration. Re-verify (and
     // reconnect) when the workspace or tokens change, so posting is only ever

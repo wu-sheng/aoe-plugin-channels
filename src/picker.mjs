@@ -6,6 +6,8 @@
 //
 // Deliberately does not import ./core.mjs (avoids an import cycle).
 
+import { rankSessions } from "./session-search.mjs";
+
 const PAGE_SIZE = 10;
 const SNAPSHOT_TTL_MS = 15 * 60 * 1000;
 const MAX_SNAPSHOT_USERS = 200; // latest snapshot per team/channel/user
@@ -15,6 +17,14 @@ const MAX_INPUT_CHARS = 500; // command text parsed
 const MAX_QUERY_CHARS = 100;
 const MAX_TITLE_CHARS = 80;
 const MAX_OUTPUT_CHARS = 3500;
+
+// Agent-assisted search (session_search_agent = "claude") runs detached from
+// the serial DM queue, one agent call at a time, with a short queue of the
+// latest request per user behind it.
+const AGENT_TIMEOUT_MS = 30_000; // then answer with the local ranking
+const SEARCH_MAX_AGE_MS = 2 * 60 * 1000; // an in-flight marker older than this is ignored
+const MAX_QUEUED_SEARCHES = 5;
+const MAX_RANK_TITLE_CHARS = 200;
 
 const MIN_SHORT_ID = 5; // longer than any pick number, so `open 1234x` is never a number
 
@@ -34,7 +44,7 @@ const USAGE =
   "Pick a session to talk to:\n" +
   "• `sessions`: active sessions\n" +
   "• `all`: every session, including idle and stopped ones\n" +
-  "• `search <text>`: find a session by title, agent or ID\n" +
+  "• `search <text>`: find a session by title, agent, ID or topic\n" +
   "• `next` or `prev`: more results from your last list\n" +
   "• `3` or `open 3`: pick result 3 from your last list\n" +
   "• `open <title or ID>`: pick a session directly\n" +
@@ -80,6 +90,33 @@ function isActive(s) {
   return ACTIVE_STATUSES.has(statusOf(s));
 }
 
+const SEARCH_VERB =
+  /^(?:(?:hey|hi|ok|okay)[,\s]+)?(?:(?:could|can|would|will)\s+you\s+)?(?:please\s+)?(?:search|find|look\s+for|look\s+up)(?:\s+for)?\s+(.+)$/i;
+const ABOUT = "(?:about|for|on|with|regarding|related\\s+to|working\\s+on|handling|doing|named|called|titled)";
+const SEARCH_SUBJECT = new RegExp(
+  `^(?:me\\s+)?(?:(?:the|a|an|any|my)\\s+)?(?:sessions?|agents?)\\s+(?:(?:that|which)\\s+(?:is|are|was)\\s+)?${ABOUT}\\s+(.+)$`, "i");
+const WHICH_SESSION = new RegExp(`^(?:which|what)\\s+(?:sessions?|agents?)\\s+(?:is|are|was|were)\\s+${ABOUT}\\s+(.+)$`, "i");
+const IS_THERE = new RegExp(
+  `^(?:is\\s+there|are\\s+there|do\\s+(?:i|we)\\s+have)\\s+(?:(?:a|an|any)\\s+)?(?:sessions?|agents?)\\s+${ABOUT}\\s+(.+)$`, "i");
+
+/**
+ * The query of a search request (`search X`, `find X`, `could you find the
+ * session about X?`, `which session is about X?`), or null if `t` is not one.
+ */
+function searchQuery(t) {
+  const s = t.replace(/[.!?]+$/, "").trim();
+  let m = SEARCH_VERB.exec(s);
+  let q = m ? m[1] : null;
+  if (q !== null) {
+    const sub = SEARCH_SUBJECT.exec(q.trim());
+    if (sub) q = sub[1];
+  } else if ((m = WHICH_SESSION.exec(s) || IS_THERE.exec(s))) {
+    q = m[1];
+  }
+  if (q === null) return null;
+  return q.replace(/^[`*_~"']+|[`*_~"']+$/g, "").replace(/[?]+$/, "").trim();
+}
+
 /** Parse a DM into a command. Returns { cmd, arg? }. */
 function parse(raw) {
   let t = String(raw ?? "").slice(0, MAX_INPUT_CHARS).trim();
@@ -99,9 +136,8 @@ function parse(raw) {
   }
   if (/^(?:next|more|n|next page|>)$/.test(lower)) return { cmd: "next" };
   if (/^(?:prev|previous|back|p|prev page|previous page|<)$/.test(lower)) return { cmd: "prev" };
-  if ((m = /^(?:search|find)\s+(.+)$/i.exec(t))) {
-    return { cmd: "search", arg: m[1].replace(/[?]+$/, "").trim().slice(0, MAX_QUERY_CHARS) };
-  }
+  const q = searchQuery(t);
+  if (q !== null) return { cmd: "search", arg: q.slice(0, MAX_QUERY_CHARS) };
   if (/^(?:help|usage|\?|commands)$/.test(lower)) return { cmd: "help" };
 
   const words = new Set(lower.split(/[^a-z0-9]+/).filter(Boolean));
@@ -121,6 +157,11 @@ export class Picker {
     this.service = service;
     this.snapshots = new Map(); // userKey -> snapshot (latest)
     this.menuRoots = new Map(); // `${teamId}|${channelId}|${threadRef}` -> snapshot
+    this.searching = new Map(); // userKey -> in-flight agent search job (latest request)
+    this.searchQueue = new Map(); // userKey -> job waiting for the agent slot
+    this.agentBusy = false; // at most one agent search at a time
+    this.agentTask = null; // promise of the running agent search (tests await it)
+    this.agentTimeoutMs = AGENT_TIMEOUT_MS;
   }
 
   #now() {
@@ -149,6 +190,24 @@ export class Picker {
     for (const [k, s] of this.menuRoots) if (s.expiresAt <= now) this.menuRoots.delete(k);
     while (this.snapshots.size > MAX_SNAPSHOT_USERS) this.snapshots.delete(this.snapshots.keys().next().value);
     while (this.menuRoots.size > MAX_MENU_ROOTS) this.menuRoots.delete(this.menuRoots.keys().next().value);
+    for (const [k, j] of this.searching) if (j.startedAt + SEARCH_MAX_AGE_MS <= now) this.searching.delete(k);
+    while (this.searching.size > MAX_SNAPSHOT_USERS) this.searching.delete(this.searching.keys().next().value);
+  }
+
+  /** Retire the user's latest list and any search of theirs still in flight. */
+  #retire(key) {
+    this.snapshots.delete(key);
+    this.searching.delete(key);
+    this.searchQueue.delete(key);
+  }
+
+  #inFlight(e) {
+    const j = this.searching.get(this.#userKey(e));
+    return j && j.startedAt + SEARCH_MAX_AGE_MS > this.#now() ? j : null;
+  }
+
+  #isCurrent(job) {
+    return this.searching.get(job.key) === job && job.startedAt + SEARCH_MAX_AGE_MS > this.#now();
   }
 
   /**
@@ -183,15 +242,8 @@ export class Picker {
         return this.#list(e, "active", "Active sessions", (s) => isActive(s));
       case "all":
         return this.#list(e, "all", "All sessions", () => true);
-      case "search": {
-        const q = c.arg.toLowerCase();
-        if (!q) return this.#send(e, USAGE);
-        return this.#list(e, "search", `Sessions matching "${clean(c.arg, 40)}"`, (s) =>
-          String(s.title ?? "").toLowerCase().includes(q) ||
-          String(s.tool ?? "").toLowerCase().includes(q) ||
-          s.id.toLowerCase().startsWith(q),
-        );
-      }
+      case "search":
+        return this.#search(e, c.arg);
       case "next":
       case "prev":
         return this.#page(e, threadSnap, c.cmd === "next" ? 1 : -1);
@@ -221,11 +273,19 @@ export class Picker {
   }
 
   async #list(e, kind, heading, predicate) {
-    // Any new list request retires the previous one, so a bare number can
-    // never pick from a list the user has moved on from.
-    this.snapshots.delete(this.#userKey(e));
+    // Any new list request retires the previous one (and any search still in
+    // flight), so a bare number can never pick from a list the user has moved
+    // on from.
+    this.#retire(this.#userKey(e));
     const live = await this.#liveSessions();
-    const matched = live.filter(predicate);
+    return this.#showList(e, kind, heading, live.filter(predicate), live);
+  }
+
+  /**
+   * Post `matched` as a numbered list. `isCurrent` is called once, after the
+   * post, and decides whether it becomes the user's latest list.
+   */
+  async #showList(e, kind, heading, matched, live, { isCurrent = () => true, note = "", emptyText = "" } = {}) {
     const snap = {
       userKey: this.#userKey(e),
       teamId: e.teamId,
@@ -235,16 +295,205 @@ export class Picker {
       total: matched.length,
       items: this.#toItems(matched, live),
       page: 0,
+      note,
       expiresAt: this.#now() + SNAPSHOT_TTL_MS,
     };
     if (snap.items.length === 0) {
       const text =
-        kind === "active" ? "No active sessions right now. Send `all` to include idle and stopped ones." :
+        emptyText ||
+        (kind === "active" ? "No active sessions right now. Send `all` to include idle and stopped ones." :
         kind === "all" ? "No sessions found." :
-        `${heading}: none found. Send \`all\` to see every session.`;
-      return this.#send(e, text);
+        `${heading}: none found. Send \`all\` to see every session.`);
+      await this.#send(e, text);
+      isCurrent();
+      return;
     }
-    return this.#postPage(e, snap);
+    return this.#postPage(e, snap, isCurrent);
+  }
+
+  // ---- search ----
+
+  #agent() {
+    return this.service.config?.sessionSearchAgent === "claude" ? "claude" : "";
+  }
+
+  /** service.rankSessions (tests) overrides the bundled ranker. */
+  #ranker() {
+    return typeof this.service.rankSessions === "function" ? this.service.rankSessions : rankSessions;
+  }
+
+  /** Rank `live` for `query`. Never rejects: falls back to local, then literal, matching. */
+  async #rank(query, live, agent) {
+    const literal = () => {
+      const q = query.toLowerCase();
+      return {
+        ids: live
+          .filter((s) =>
+            String(s.title ?? "").toLowerCase().includes(q) ||
+            String(s.tool ?? "").toLowerCase().includes(q) ||
+            s.id.toLowerCase().startsWith(q))
+          .map((s) => s.id),
+        assisted: false,
+      };
+    };
+    const fn = this.#ranker();
+    // Only what ranking needs: no paths or other session metadata.
+    const input = live.map((s) => ({
+      id: s.id,
+      title: clean(s.title, MAX_RANK_TITLE_CHARS),
+      tool: clean(s.tool, 30),
+      status: statusOf(s),
+    }));
+    try {
+      const r = await fn(query, input, { agent });
+      return {
+        ids: Array.isArray(r?.ids) ? r.ids.filter((x) => typeof x === "string" && x) : [],
+        assisted: agent === "claude" && r?.assisted === true,
+      };
+    } catch {
+      this.#log(agent ? "agent session search failed; using local search" : "session search failed; using literal search");
+      return agent ? this.#rank(query, live, "") : literal();
+    }
+  }
+
+  async #search(e, raw) {
+    const query = String(raw ?? "").trim();
+    if (!query) return this.#send(e, USAGE);
+    const key = this.#userKey(e);
+    this.#retire(key);
+    if (this.#agent() !== "claude") {
+      const live = await this.#liveSessions();
+      const result = await this.#rank(query, live, "");
+      return this.#showRanked(e, query, result, () => true);
+    }
+
+    // Agent search: answer from a detached task so slow agent calls never hold
+    // up the serial DM queue (thread replies keep flowing). Until it lands,
+    // bare numbers and paging refuse instead of using an older list.
+    const job = { e, key, query, startedAt: this.#now() };
+    this.searching.set(key, job);
+    this.#prune();
+    if (!(await this.#allowed(e))) {
+      if (this.searching.get(key) === job) this.searching.delete(key);
+      return;
+    }
+    await this.#send(e, `Searching for "${clean(query, 40)}"…`);
+    if (!this.#isCurrent(job)) return;
+    if (this.agentBusy) {
+      this.searchQueue.delete(key);
+      this.searchQueue.set(key, job);
+      while (this.searchQueue.size > MAX_QUEUED_SEARCHES) {
+        const [k, old] = this.searchQueue.entries().next().value;
+        this.searchQueue.delete(k);
+        if (this.searching.get(k) === old) this.searching.delete(k);
+        void this.#send(old.e, "Too many searches are waiting, so that one was dropped. Please try again.");
+      }
+      return;
+    }
+    this.agentTask = this.#runAgent(job);
+  }
+
+  async #runAgent(job) {
+    this.agentBusy = true;
+    let call = null;
+    try {
+      if (!this.#isCurrent(job)) return;
+      const live = await this.#liveSessions();
+      if (!this.#isCurrent(job)) return;
+      // Last gate before session titles can leave the machine: the route must
+      // still allow this user (fail closed) and the setting must still be claude.
+      if (!(await this.#allowed(job.e))) {
+        if (this.searching.get(job.key) === job) this.searching.delete(job.key);
+        return;
+      }
+      if (!this.#isCurrent(job)) return;
+      if (this.#agent() !== "claude") {
+        await this.#deliver(job, await this.#rank(job.query, live, ""));
+        return;
+      }
+      call = this.#rank(job.query, live, "claude");
+      let timer;
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), this.agentTimeoutMs);
+        timer.unref?.();
+      });
+      let result = await Promise.race([call, timeout]);
+      clearTimeout(timer);
+      if (!result) {
+        this.#log("agent session search timed out; using local search");
+        result = await this.#rank(job.query, live, "");
+      }
+      if (!this.#isCurrent(job)) {
+        this.#log("ignored a stale search result");
+        return;
+      }
+      await this.#deliver(job, result);
+    } catch {
+      this.#log("search failed");
+      if (this.#isCurrent(job)) {
+        this.searching.delete(job.key);
+        await this.#send(job.e, "Sorry, that search failed. Please try again, or send `all`.");
+      }
+    } finally {
+      if (this.searching.get(job.key) === job) this.searching.delete(job.key);
+      // Keep the slot until the agent call itself settles (after a timeout too),
+      // so there is never more than one agent call at a time.
+      if (call) await call.catch(() => {});
+      this.agentBusy = false;
+      this.#nextSearch();
+    }
+  }
+
+  #nextSearch() {
+    for (const [k, job] of this.searchQueue) {
+      this.searchQueue.delete(k);
+      if (this.#isCurrent(job)) {
+        this.agentTask = this.#runAgent(job);
+        return;
+      }
+    }
+  }
+
+  async #deliver(job, result) {
+    const isCurrent = () => {
+      if (!this.#isCurrent(job)) return false;
+      this.searching.delete(job.key);
+      return true;
+    };
+    const live = await this.#liveSessions(); // revalidate against the sessions live now
+    if (this.#isCurrent(job) && result.assisted && this.#agent() !== "claude") {
+      // Agent search was turned off meanwhile: never present it as assisted.
+      result = await this.#rank(job.query, live, "");
+    }
+    if (!this.#isCurrent(job)) {
+      this.#log("ignored a stale search result");
+      return;
+    }
+    return this.#showRanked(job.e, job.query, result, isCurrent, live);
+  }
+
+  /** Show ranked IDs that are still live, in rank order. Never auto-selects. */
+  async #showRanked(e, query, result, isCurrent, live) {
+    live ??= await this.#liveSessions();
+    const byId = new Map(live.map((s) => [s.id, s]));
+    const seen = new Set();
+    const matched = [];
+    for (const id of result.ids) {
+      if (seen.has(id) || !byId.has(id)) continue;
+      seen.add(id);
+      matched.push(byId.get(id));
+    }
+    const q = clean(query, 40);
+    const assisted = result.assisted === true;
+    return this.#showList(e, "search", assisted ? `Suggested sessions for "${q}"` : `Sessions matching "${q}"`, matched, live, {
+      isCurrent,
+      note: assisted ? "Suggestions may be wrong. Check the title before you pick." : "",
+      emptyText: `No sessions match "${q}". Send \`all\` to see every session.`,
+    });
+  }
+
+  #stillSearching(e, job) {
+    return this.#send(e, `Still searching for "${clean(job.query, 40)}". Send a number after the results arrive.`);
   }
 
   #latest(e) {
@@ -253,6 +502,8 @@ export class Picker {
   }
 
   async #page(e, threadSnap, delta) {
+    const job = threadSnap ? null : this.#inFlight(e);
+    if (job) return this.#stillSearching(e, job);
     const snap = threadSnap ?? this.#latest(e);
     if (!snap || snap.expiresAt <= this.#now()) return this.#send(e, `There's no recent list. ${LIST_HINT}`);
     const pages = Math.ceil(snap.items.length / PAGE_SIZE);
@@ -265,7 +516,7 @@ export class Picker {
     return this.#postPage(e, { ...snap, page: next });
   }
 
-  async #postPage(e, snap) {
+  async #postPage(e, snap, isCurrent = () => true) {
     const start = snap.page * PAGE_SIZE;
     const rows = snap.items.slice(start, start + PAGE_SIZE);
     const end = start + rows.length;
@@ -279,23 +530,30 @@ export class Picker {
     if (snap.page > 0) nav.push("`prev` to go back");
     let footer = `Send a number to pick a session and open a new thread with it.${nav.length ? ` ${nav.join(", ")}.` : ""}`;
     if (snap.items.length < snap.total) footer += ` Only the first ${snap.items.length} are listed. Use \`search\` to narrow it down.`;
+    if (snap.note) footer += ` ${snap.note}`;
     lines.push(footer);
     const posted = await this.#send(e, lines.join("\n"));
     const key = snap.userKey;
+    // A newer request made while this posted owns the user's latest list.
+    const current = isCurrent();
     if (!posted?.threadRef) {
       // The user never saw this list, so bare numbers must not pick from it
       // or from an older one.
-      this.snapshots.delete(key);
+      if (current) this.snapshots.delete(key);
       return;
     }
     snap.expiresAt = this.#now() + SNAPSHOT_TTL_MS;
     this.menuRoots.set(this.#rootKey(snap.teamId, snap.channelId, posted.threadRef), snap);
-    this.snapshots.delete(key);
-    this.snapshots.set(key, snap);
+    if (current) {
+      this.snapshots.delete(key);
+      this.snapshots.set(key, snap);
+    }
     this.#prune();
   }
 
   async #pickNumber(e, threadSnap, n) {
+    const job = threadSnap ? null : this.#inFlight(e);
+    if (job) return this.#stillSearching(e, job);
     const snap = threadSnap ?? this.#latest(e);
     if (!snap || snap.expiresAt <= this.#now()) {
       return this.#send(e, `There's no recent list to pick from. ${LIST_HINT}`);

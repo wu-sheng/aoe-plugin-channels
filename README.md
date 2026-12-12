@@ -4,6 +4,8 @@ Choose an existing [Agent of Empires](https://www.agent-of-empires.com/) session
 
 AoE Channels runs as an AoE plugin worker. Slack is its first messaging integration. The worker uses [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/) over an outbound connection. It needs no public webhook, separate service, or desktop app.
 
+[Architecture and thread routing](ARCHITECTURE.md) · [MCP connector](CONNECTOR.md)
+
 ## Start a conversation in a DM
 
 After [setup](#1-create-the-slack-app), open the app's **Messages** tab in Slack. Send `sessions` as a new message. You can also ask “Could you list active sessions?”
@@ -13,16 +15,25 @@ After [setup](#1-create-the-slack-app), open the app's **Messages** tab in Slack
 | `sessions` | Active sessions, with the agent, status and a short ID |
 | `all` | Include idle and stopped sessions |
 | `search observability` | Search titles, agent names and ID prefixes, including idle sessions |
+| `search the project that monitors AI agents` | [Find sessions by description](#search-by-description) with optional Claude assistance |
 | `next` or `prev` | Move through a long list |
 | `2` | Pick the second result from the latest list. To pick from an older list, reply under that list. |
 | `open <title or ID prefix>` | Open a unique match, or see a list of candidates |
 | `help` | Show the available commands |
 
-**Every pick starts a new Slack thread.** Choose **Reply in thread** under the bot's new session message to send your first prompt. Continue there for answers and clarifying questions. Pick the same session again for a different topic. Both threads share the agent's existing session and history. The plugin never chooses a default agent for unrelated DM text.
+**Every pick starts a new Slack thread.** Choose **Reply in thread** under the bot's new session message to send your first prompt. Continue there for answers and clarifying questions. Pick the same session again for a different topic. The older thread stays usable. Both threads share the agent’s existing session and history. For independent agent context, use separate AoE sessions. The plugin never chooses a default agent for unrelated DM text.
 
 Lists last 15 minutes in the worker's memory. Numbers refer to the IDs in the list you saw. Archived, trashed and snoozed sessions are excluded. The bot checks the session again before delivering a reply. If the agent is busy, AoE may queue your message.
 
 When a DM arrives, the prompt tells the agent to call `reply` with that thread's `question_id` for each answer. A follow-up `ask` carrying the same ID goes directly into that thread. Independent questions omit the ID and follow the usual notification policy. These are explicit tool calls. The worker never mirrors the agent's transcript to Slack.
+
+### Search by description
+
+Send `search the project that monitors AI agents` or `which session is working on database migrations?` as a new DM. Check the numbered suggestions, then send a number to start a thread. Searching alone sends nothing to the sessions. If a search is still running, wait for its results before choosing. Send `all` for the full list.
+
+Search checks names, agent tools and ID prefixes locally. It can also handle abbreviations and typos. For searches by meaning, set `session_search_agent = "claude"` under [Routing](#routing) and sign in to the Claude CLI as the account running AoE. When a direct match fails, the worker can ask Claude Haiku to rank up to 50 candidates. If Claude is unavailable or exceeds 12 seconds, search falls back to local matching.
+
+**Privacy and cost.** Assisted search uses your Claude account and may consume quota. It sends the search text and numbered session titles, agent names and statuses to the model. Keep secrets out of titles and queries. The worker omits session ID, path and transcript fields. The model cannot inspect conversations, open a session or run tools. Leave the setting empty for local search only.
 
 ## Let an agent start a thread
 
@@ -34,7 +45,7 @@ The Slack message includes the AoE session title, agent, a short session ID, and
 
 - **`ask`** returns a question ID and asks the agent to end its turn. It posts immediately unless you enable the [dashboard wait](#dashboard-first-wait) or [adaptive delivery](#adaptive-delivery).
 - **A human thread reply** from an allowed user goes to the session that asked. AoE can resume a stopped session or queue the reply while the agent works.
-- **`reply`** lets the originating session send a follow-up in the same thread. The agent must call this tool to send an answer back to Slack.
+- **`reply`** lets the originating session send a follow-up in the same thread. The worker sends only explicit answers. A fallback command is available for older host sessions.
 
 Ordinary chat, progress updates, and transcripts stay out of Slack. With adaptive delivery enabled, the plugin can send a link to an unanswered native choice or approval. It leaves the question text and options in AoE. Tell the agent when to use `ask`. A new top-level Slack message does not start an agent session.
 
@@ -89,6 +100,7 @@ channel_id = "C0123ABCD"
 allowed_user_ids = ["U0123ABCD"]
 question_ttl_minutes = 1440
 max_active_questions = 200
+session_search_agent = ""   # optional, set to "claude" for assisted DM search
 dashboard_wait_seconds = 0   # 0 = post to Slack immediately (v0.1 behavior)
 ```
 
@@ -117,7 +129,7 @@ problem and pending notifications wait for the connection to return. The worker 
 only its connection flag, timestamp and process ID in a private `slack-status.json` beside
 the desktop activity file. It refreshes this status every ten seconds while connected.
 
-**Leaving** immediately sends new questions to Slack. The next check also releases pending questions after checking for answers. Leaving persists through Slack conversations, inactivity and restarts. Choose **Auto** or type or answer in the desktop's dashboard to return.
+**Leaving** immediately sends new questions to Slack. The next check also releases pending questions after checking for answers. Leaving persists through Slack conversations, inactivity and restarts. Choose **Auto** or type or answer in the desktop dashboard to return. With the updated desktop, explicit web input also returns you to Auto during a temporary Slack disconnect.
 
 **Auto** uses these settings across all agents.
 
@@ -128,7 +140,7 @@ the desktop activity file. It refreshes this status every ten seconds while conn
 | Recent explicit input in the dashboard | Quiet for 30 minutes. A choice that blocks work can still generate one reminder 30 minutes after it was raised. |
 | More recent message from an allowed Slack user | Immediately for five minutes after the last message in the configured channel, unless the user returns to the dashboard |
 
-A top-level Slack message counts as activity only. It starts no session. For an MCP question, any dashboard prompt in the same session after the ask counts as an answer. Use `ask(question, blocking=true)` when the user must make a decision before work can continue. A blocking deadline runs from the question's creation. Activity in another session does not restart it.
+In shared channels, a top-level message counts as activity only. In the configured bot DM it can also list, search or select an existing session. For an MCP question, any dashboard prompt in the same session after the ask counts as an answer. Use `ask(question, blocking=true)` when the user must make a decision before work can continue. A blocking deadline runs from the question's creation. Activity in another session does not restart it.
 
 ### Native questions and approvals
 
@@ -170,7 +182,7 @@ Both paths expose `ask` and `reply` under the same MCP server name, `ws_remotede
 | Claude Code | AoE's native plugin MCP endpoint |
 | Codex, Kiro, and other host agents accepting stdio MCP | A small [stdio connector](CONNECTOR.md) for each session, using a private Unix socket to reach the shared worker |
 
-If a host agent lacks a working MCP reply tool, a DM prompt includes a one-use local command as a fallback. It accepts the answer on standard input. The worker checks the same thread and session before posting. The key works for one reply, expires in an hour or on worker restart, and appears in the session prompt. Keep the command private. The agent still needs to use a tool or run the command to answer. Receiving a delivery confirmation only means that AoE accepted the message.
+If the worker has not seen the session list or call its MCP tools, a DM prompt can include a one-use local command as a fallback. It accepts the answer on standard input. The worker checks the same thread and session before posting. The key works for one reply, expires in an hour or on worker restart, and appears in the session prompt. Keep the command private. The agent still needs to use a tool or run the command to answer. Receiving a delivery confirmation only means that AoE accepted the message.
 
 Terminal-only sessions receive no tools. The connector requires a Unix host and cannot serve sandboxed agents. Claude Code in a sandbox depends on [AoE's native MCP routing](https://github.com/agent-of-empires/agent-of-empires/blob/v1.28.0/docs/plugin-api.md#serving-mcp-servers-api_version--26).
 
