@@ -28,7 +28,7 @@ const RESET_KINDS = ["Stopped", "AgentStartupError", "IntegrationLost", "Session
 const RESET_SQL =
   "SELECT MAX(" +
   RESET_KINDS.map(
-    (k) => `COALESCE((SELECT MAX(seq) FROM acp_events ${IDX} WHERE session_id = ?1 AND discriminant = '${k}'), 0)`,
+    (k) => `COALESCE((SELECT MAX(seq) FROM acp_events ${IDX} WHERE session_id = ? AND discriminant = '${k}'), 0)`,
   ).join(", ") +
   ") AS s";
 
@@ -36,10 +36,10 @@ function requestSql(req, res, nonce, resNonce, extra) {
   return (
     `SELECT q.seq AS seq, q.created_at AS at, json_extract(q.event_json, '${nonce}') AS nonce` +
     ` FROM acp_events AS q ${IDX}` +
-    ` WHERE q.session_id = ?1 AND q.discriminant = '${req}' AND q.seq > ?2` +
+    ` WHERE q.session_id = ? AND q.discriminant = '${req}' AND q.seq > ?` +
     ` AND json_type(q.event_json, '${nonce}') = 'text'${extra}` +
     ` AND NOT EXISTS (SELECT 1 FROM acp_events AS r ${IDX}` +
-    ` WHERE r.session_id = ?1 AND r.discriminant = '${res}' AND r.seq > q.seq` +
+    ` WHERE r.session_id = q.session_id AND r.discriminant = '${res}' AND r.seq > q.seq` +
     ` AND json_extract(r.event_json, '${resNonce}') = json_extract(q.event_json, '${nonce}'))` +
     ` ORDER BY q.seq ASC LIMIT ${MAX_PER_SESSION}`
   );
@@ -67,13 +67,13 @@ const ELICITATION_SQL = requestSql(
 // First seq inside the time window, via idx_acp_events_session_created_at.
 const WINDOW_SEQ_SQL =
   "SELECT seq FROM acp_events INDEXED BY idx_acp_events_session_created_at" +
-  " WHERE session_id = ?1 AND created_at >= ?2 ORDER BY created_at ASC LIMIT 1";
+  " WHERE session_id = ? AND created_at >= ? ORDER BY created_at ASC LIMIT 1";
 
 // Same predicates as src/dashboard.mjs PROMPT_SQL: a person in the dashboard,
 // not synthesized, not relayed from another session or a plugin.
 const WEB_SQL =
   `SELECT created_at AS at FROM acp_events ${IDX}` +
-  " WHERE session_id = ?1 AND discriminant = 'UserPromptSent' AND seq >= ?2 AND created_at >= ?3" +
+  " WHERE session_id = ? AND discriminant = 'UserPromptSent' AND seq >= ? AND created_at >= ?" +
   " AND json_extract(event_json, '$.UserPromptSent.origin') = 'dashboard'" +
   " AND COALESCE(json_extract(event_json, '$.UserPromptSent.synthesized'), 0) = 0" +
   " AND json_extract(event_json, '$.UserPromptSent.origin_session') IS NULL" +
@@ -120,7 +120,7 @@ export async function readNative(path, sessionIds, nowMs) {
     db.exec("BEGIN"); // one consistent snapshot for all sessions
     try {
       for (const id of ids) {
-        const after = int(reset.get(id)?.s) ?? 0;
+        const after = int(reset.get(...RESET_KINDS.map(() => id))?.s) ?? 0;
         for (const [stmt, kind] of [
           [elicitations, "question"],
           [approvals, "approval"],
