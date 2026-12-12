@@ -3,8 +3,10 @@
 // newline-delimited JSON-RPC 2.0 over stdio. Node 22.15+ provides the global
 // WebSocket and fetch this worker relies on; it has no third-party deps.
 import { startWorker } from "../src/worker.mjs";
+import { slackStatusPath } from "../src/status.mjs";
 
-const worker = startWorker();
+// Only the production entrypoint publishes the desktop's Slack status file.
+const worker = startWorker({ statusPath: slackStatusPath() });
 
 // Stop cleanly on the host's stop signals: EOF on stdin, or a termination
 // signal. shutdown() closes the Slack socket and removes connector sockets.

@@ -44,6 +44,8 @@ export class SocketMode {
     this.maxBackoffMs = maxBackoffMs;
 
     this.handler = () => {};
+    this.stateHandler = () => {};
+    this.connected = false; // true only between a hello and the next close/reconnect/stop
     this.stopped = false;
     this.ws = null;
     this.backoff = initialBackoffMs;
@@ -55,6 +57,21 @@ export class SocketMode {
     this.handler = cb;
   }
 
+  /** @param {(connected:boolean)=>void} cb told when a hello arrives and when that connection ends. */
+  onState(cb) {
+    this.stateHandler = cb;
+  }
+
+  #setConnected(v) {
+    if (this.connected === v) return;
+    this.connected = v;
+    try {
+      this.stateHandler(v);
+    } catch {
+      this.log("socketmode: state handler error");
+    }
+  }
+
   start() {
     this.stopped = false;
     this.#connect();
@@ -64,6 +81,7 @@ export class SocketMode {
     this.stopped = true;
     this.#clearTimers();
     this.#closeSocket();
+    this.#setConnected(false);
   }
 
   #clearTimers() {
@@ -140,6 +158,7 @@ export class SocketMode {
 
   #reconnect() {
     if (this.stopped) return;
+    this.#setConnected(false);
     this.#clearTimers();
     this.#closeSocket();
     this.#scheduleReconnect();
@@ -164,6 +183,7 @@ export class SocketMode {
         if (this.helloTimer) clearTimeout(this.helloTimer);
         this.helloTimer = null;
         this.backoff = this.initialBackoffMs; // healthy connection: reset backoff.
+        this.#setConnected(true);
         return;
       case "disconnect":
         // Slack asks us to reconnect (e.g. refresh_requested). Open a fresh one.

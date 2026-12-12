@@ -55,6 +55,8 @@ export function makeHarness({
   timers,
   presencePath,
   readNative,
+  statusPath, // temporary Slack status file; publishing stays off without one
+  statusOptions,
   storage: sharedStorage, // pass a Map to simulate a worker restart over the same storage
 } = {}) {
   const hostToWorker = new PassThrough();
@@ -102,6 +104,8 @@ export function makeHarness({
     timers,
     presencePath,
     readNative,
+    statusPath,
+    statusOptions,
     fetchImpl,
     wsFactory,
     now,

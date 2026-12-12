@@ -36,6 +36,8 @@ export function shortestUniqueId(id, allIds) {
   return id;
 }
 
+class SlackDownError extends Error {}
+
 export class ChannelService {
   /**
    * @param {object} opts
@@ -73,6 +75,21 @@ export class ChannelService {
 
   #adaptiveOn() {
     return !!this.adaptive?.enabled() && !!this.dashboard;
+  }
+
+  /** Adaptive delivery is on and Slack is disconnected: notify nothing. undefined counts as connected. */
+  #slackDown() {
+    return this.#adaptiveOn() && this.channel.connected === false;
+  }
+
+  #downResult(name) {
+    return textResult(
+      `Slack is disconnected right now, so AoE Channels cannot ${name === TOOL_REPLY ? "send this follow-up" : "deliver this question"}. ` +
+        "It was NOT recorded or sent, and any earlier pending question from this session is unchanged. " +
+        "Ask the user directly in your chat response so they can answer in the AoE dashboard, then END YOUR TURN. " +
+        "Do not retry this tool until the user says Slack is back.",
+      true,
+    );
   }
 
   tools() {
@@ -163,11 +180,13 @@ export class ChannelService {
       );
     }
     args = args && typeof args === "object" ? args : {};
+    if ((name === TOOL_ASK || name === TOOL_REPLY) && this.#slackDown()) return this.#downResult(name);
     try {
       if (name === TOOL_ASK) return await this.#ask(sessionId, args);
       if (name === TOOL_REPLY) return await this.#reply(sessionId, args);
       return textResult(`Unknown tool ${name}.`, true);
     } catch (err) {
+      if (err instanceof SlackDownError) return this.#downResult(name);
       // Never surface raw channel/API error text to the agent.
       this.log(`tool ${name} failed`);
       return textResult(`The ${name} request could not be completed. Check the plugin worker log.`, true);
@@ -228,6 +247,7 @@ export class ChannelService {
     // change cannot route a reply into or out of this thread.
     const teamId = this.channel.teamId;
     const channelId = this.channel.channelId;
+    if (this.#slackDown()) throw new SlackDownError(); // disconnected during the awaits above
     const { threadRef } = await this.channel.postQuestion({ sessionId, questionId, text: question, sessionLabel });
     await this.store.addQuestion({
       questionId,
@@ -268,11 +288,13 @@ export class ChannelService {
       return this.#askDashboardFirst(sessionId, question, { blocking, strong: policy === "strong" });
     }
     const outcome = await this.pending.transact((items) => {
+      if (this.#slackDown()) return { down: true }; // recheck after the policy read: keep the earlier hold
       const existing = Object.keys(items).find((id) => items[id]?.session_id === sessionId) ?? null;
       if (existing && items[existing].posting_at) return { busy: existing };
       if (existing) delete items[existing];
       return { superseded: existing };
     });
+    if (outcome.down) return this.#downResult(TOOL_ASK);
     if (outcome.busy) {
       return textResult(
         `Your previous question ${outcome.busy} is being posted to Slack right now. ` +
@@ -309,7 +331,7 @@ export class ChannelService {
 
   /** Adaptive poll: post every held question that is now due (at most once each). */
   async evaluateHeld(policy) {
-    if (!this.pending || !this.#adaptiveOn()) return;
+    if (!this.pending || !this.#adaptiveOn() || this.#slackDown()) return;
     const ids = await this.pending.transact((items) => Object.keys(items).filter((id) => !items[id].posting_at));
     for (const id of ids) {
       await this.#onDeadline(id, (rec) => this.#heldDue(rec, policy)).catch(() => this.log("held question handling failed"));
@@ -476,6 +498,7 @@ export class ChannelService {
         return { kind: "expired", rec };
       }
       if (mayPost && !mayPost(rec)) return { kind: "hold" };
+      if (this.#slackDown()) return { kind: "hold" }; // reconnect re-evaluates it
       const seen = await this.dashboard.sawDashboardPrompt(rec.session_id, rec.baseline);
       if (seen === true) {
         delete items[id];
@@ -542,6 +565,10 @@ export class ChannelService {
       verdict = await this.pending.transact((items) => {
         const cur = items[id];
         if (!cur || cur.posting_at !== rec.posting_at || cur.session_id !== sessionId) return "gone";
+        if (this.#slackDown()) {
+          delete cur.posting_at; // nothing was sent: keep holding for after reconnect
+          return "held";
+        }
         let why = "ok";
         if (!this.channel.isConfigured() || cur.team_id !== this.channel.teamId || cur.channel_id !== this.channel.channelId) {
           why = "route";
@@ -556,7 +583,7 @@ export class ChannelService {
     } catch {
       verdict = "error";
     }
-    if (verdict === "gone") return; // cancelled meanwhile (lifecycle, replaced)
+    if (verdict === "gone" || verdict === "held") return; // cancelled meanwhile, or Slack went down
     if (verdict === "session_gone") {
       // Archived, trashed or deleted (possibly while the worker was down).
       // Do not message it: that could revive an archived session.
@@ -736,6 +763,7 @@ export class ChannelService {
         true,
       );
     }
+    if (this.#slackDown()) return this.#downResult(TOOL_REPLY);
     await this.channel.postReply({ channelId: rec.channel_id, threadRef: rec.thread_ref, text: message });
     return textResult(`Follow-up sent to the thread for ${questionId}.`);
   }

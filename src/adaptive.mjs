@@ -118,6 +118,11 @@ export class Adaptive {
     );
   }
 
+  /** Adaptive on but Slack's Socket Mode is down. undefined (fakes) counts as up. */
+  slackDown() {
+    return this.enabled() && this.channel.connected === false;
+  }
+
   #route() {
     return { team: this.channel.teamId, channel: this.channel.channelId };
   }
@@ -277,6 +282,7 @@ export class Adaptive {
 
   async #tick() {
     if (!this.enabled()) return;
+    if (this.slackDown()) return; // no polling, no reminders, holds untouched until reconnect
     const obs = await this.#observe();
     await this.service.evaluateHeld(obs.policy);
     if (this.native && obs.native && obs.sessions && Array.isArray(obs.native.pending)) await this.#remind(obs);
@@ -288,7 +294,7 @@ export class Adaptive {
 
   /** Still the same route, generation and enabled; this session still live and this nonce still pending. */
   async #stillDue(gen, route, d) {
-    if (gen !== this.gen || !this.enabled()) return null;
+    if (gen !== this.gen || !this.enabled() || this.slackDown()) return null;
     const r = this.#route();
     if (r.team !== route.team || r.channel !== route.channel) return null;
     const sessions = await this.host.sessionsList().catch(() => null);
@@ -297,7 +303,7 @@ export class Adaptive {
     const now = this.now();
     const n = read ? await read(this.dashboard.path, [d.sessionId], now).catch(() => null) : null;
     if (!n?.pending?.some((p) => p && p.sessionId === d.sessionId && p.nonce === d.nonce)) return null;
-    if (gen !== this.gen || !this.enabled()) return null;
+    if (gen !== this.gen || !this.enabled() || this.slackDown()) return null;
     return { sessions, now };
   }
 

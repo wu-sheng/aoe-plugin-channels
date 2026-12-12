@@ -51,7 +51,18 @@ export class SlackAdapter {
     this.authVerified = false; // posting is refused until this is true.
     this.replyHandler = () => {};
     this.activityHandler = null;
+    this.connectionHandler = () => {};
     this.socket = null;
+  }
+
+  /** True only with verified auth and a Socket Mode connection that has said hello. */
+  get connected() {
+    return this.authVerified && !!this.socket?.connected;
+  }
+
+  /** cb(): the Socket Mode connection state may have changed; read `connected`. */
+  onConnectionChange(cb) {
+    this.connectionHandler = cb;
   }
 
   isConfigured() {
@@ -108,15 +119,21 @@ export class SlackAdapter {
       baseUrl: this.baseUrl,
       log: this.log,
     });
+    const socket = this.socket;
     this.socket.onEvent((payload) => this.#handleEvent(payload));
+    this.socket.onState(() => {
+      if (this.socket === socket) this.connectionHandler();
+    });
     this.socket.start();
     return true;
   }
 
   stop() {
     this.authVerified = false;
-    this.socket?.stop();
+    const socket = this.socket;
     this.socket = null;
+    socket?.stop();
+    if (socket) this.connectionHandler();
   }
 
   #handleEvent(payload) {

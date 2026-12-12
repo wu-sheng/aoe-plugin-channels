@@ -88,6 +88,13 @@ blocking_question_timeout_seconds = 1800
 dashboard_url = "https://desktop.example.org"
 ```
 
+Starting in 0.3.1, the desktop profile shows **Slack Not Connected** until the plugin
+verifies its configuration and receives Slack’s Socket Mode handshake. Enable adaptive
+delivery to use the controls. During a disconnect, new adaptive tool requests report the
+problem and pending notifications wait for the connection to return. The worker publishes
+only its connection flag, timestamp and process ID in a private `slack-status.json` beside
+the desktop activity file. It refreshes this status every ten seconds while connected.
+
 **Leaving** immediately sends new questions to Slack. The next check also releases pending questions after checking for answers. Leaving persists through Slack conversations, inactivity and restarts. Choose **Auto** or type or answer in the desktop's dashboard to return.
 
 **Auto** uses these settings across all agents.

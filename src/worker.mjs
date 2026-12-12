@@ -11,6 +11,7 @@ import { ChannelService } from "./core.mjs";
 import { Adaptive } from "./adaptive.mjs";
 import { SlackAdapter } from "./slack/adapter.mjs";
 import { loadConfig } from "./config.mjs";
+import { SlackStatus } from "./status.mjs";
 import { createConnector, NATIVE_AGENTS } from "../connector.mjs";
 
 // The MCP server name agents see; channel-agnostic on purpose.
@@ -28,6 +29,10 @@ export function startWorker({
   loadCredentials,
   presencePath, // desktop state file; ~/.local/state/remote-dev-desktop/channels.json otherwise
   readNative, // test hook; ./native.mjs is loaded lazily otherwise
+  // Slack status file for the desktop. Off unless given: only the production
+  // entrypoint passes the real path, tests pass a temporary one.
+  statusPath,
+  statusOptions = {}, // test hook: pid, isAlive, refreshMs, timers
   log = (msg) => process.stderr.write(`[aoe-channels] ${msg}\n`),
 } = {}) {
   const peer = new Peer({ input, output, log });
@@ -43,6 +48,14 @@ export function startWorker({
   // Identity (team + both tokens) the running connection verified against.
   // Held only in memory for comparison; never logged.
   let verified = null;
+  const status = statusPath ? new SlackStatus({ path: statusPath, now, timers, log, ...statusOptions }) : null;
+  let stopping = false;
+  // Connected means: configured, auth verified, a live Socket Mode hello, and
+  // adaptive delivery enabled. Recomputed on every connection or config change.
+  const publishStatus = () => {
+    if (!status || stopping) return;
+    status.set(!!adapter && adapter.isConfigured() && adapter.connected && !!adaptive?.enabled());
+  };
   const sameIdentity = (a, b) =>
     !!a && !!b && a.teamId === b.teamId && a.botToken === b.botToken && a.appToken === b.appToken;
 
@@ -59,6 +72,7 @@ export function startWorker({
         wsFactory,
         log,
       });
+      adapter.onConnectionChange(publishStatus);
       service = new ChannelService({
         host,
         store,
@@ -127,6 +141,7 @@ export function startWorker({
       verified = null;
     }
     adaptive.sync();
+    publishStatus();
   };
 
   // Serialize reloads: each applyConfig waits for the previous one to settle,
@@ -235,6 +250,7 @@ export function startWorker({
   peer.onNotification("plugin.command.invoke", () => {});
 
   const shutdown = async () => {
+    stopping = true;
     adaptive?.stop();
     service?.stopTimers();
     adapter?.stop();
@@ -243,6 +259,7 @@ export function startWorker({
     } catch {
       /* best effort */
     }
+    await status?.close();
   };
   input.on?.("close", shutdown);
 
@@ -257,6 +274,7 @@ export function startWorker({
     getAdapter: () => adapter,
     getAdaptive: () => adaptive,
     getConnector: () => connector,
+    getStatus: () => status,
     shutdown,
   };
 }
