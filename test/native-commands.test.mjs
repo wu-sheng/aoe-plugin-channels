@@ -37,6 +37,9 @@ const bash = (command, over = {}, args = {}) => ({
 
 const sections = (card) => card.blocks.filter((b) => b.type === "section").map((b) => b.text.text);
 const bodyOf = (card) => sections(card).join("");
+const pres = (card) => card.blocks.filter((b) => b.type === "rich_text");
+const codeOf = (card) => pres(card).map((b) => b.elements[0].elements[0].text).join("");
+const beforeCode = (card) => card.blocks[card.blocks.findIndex((b) => b.type === "rich_text") - 1].text.text;
 const buttons = (card) => card.blocks.filter((b) => b.type === "actions").flatMap((b) => b.elements);
 const count = (hay, needle) => hay.split(needle).length - 1;
 
@@ -51,6 +54,17 @@ function assertLimits(card) {
   for (const b of card.blocks) {
     if (b.type === "section") assert.ok(b.text.text.length > 0 && b.text.text.length <= 3000);
     if (b.type === "header") assert.ok(b.text.text.length <= 150);
+    if (b.type === "section") assert.equal(b.text.type, "plain_text");
+    if (b.type === "rich_text") {
+      assert.equal(b.elements.length, 1);
+      assert.equal(b.elements[0].type, "rich_text_preformatted");
+      assert.equal(b.elements[0].elements.length, 1);
+      const el = b.elements[0].elements[0];
+      assert.deepEqual(Object.keys(el).sort(), ["text", "type"]);
+      assert.equal(el.type, "text");
+      assert.ok(el.text.length > 0 && el.text.length <= 3000);
+      assert.doesNotMatch(el.text, /^[\udc00-\udfff]|[\ud800-\udbff]$/, "no split surrogate pair");
+    }
     if (b.type === "actions") for (const e of b.elements) {
       assert.ok(e.text.text.length <= 75);
       if (e.confirm) assert.ok(e.confirm.text.text.length <= 300);
@@ -66,10 +80,12 @@ test("a 2085-character repeated command renders once, in full", () => {
   assert.ok(card, "long title no longer forces the dashboard");
   assertLimits(card);
   const body = bodyOf(card);
-  assert.equal(count(body, cmd), 1, "command shown exactly once, untruncated");
-  assert.match(body, /Command \(full\):\n/);
-  assert.match(body, /Other arguments:\ndescription: Check the build/);
-  assert.doesNotMatch(body, /…/);
+  assert.equal(codeOf(card), cmd, "command shown once, untruncated, as preformatted text");
+  assert.equal(count(body, cmd.slice(0, 40)), 0, "command not repeated in plain text");
+  assert.match(beforeCode(card), /\n\nCommand \(full\):$/);
+  assert.match(body, /Description:\nCheck the build/);
+  assert.doesNotMatch(body, /Other arguments/);
+  assert.doesNotMatch(body + codeOf(card), /…/);
   const allow = buttons(card).find((b) => b.value === "allow");
   assert.match(allow.confirm.text.text, /Check the build/);
   assert.ok(!allow.confirm.text.text.includes(cmd.slice(0, 200)), "confirm carries no long name");
@@ -82,9 +98,9 @@ test("a 5000-character synthetic title and command fit across sections", () => {
   const card = buildCard(aref, bash(cmd), KEY, "repo", null);
   assert.ok(card);
   assertLimits(card);
-  assert.ok(sections(card).length >= 2);
-  assert.equal(count(bodyOf(card), cmd), 1);
-  assert.equal(bodyOf(card).length, sections(card).reduce((n, s) => n + s.length, 0));
+  assert.ok(pres(card).length >= 2);
+  assert.equal(codeOf(card), cmd);
+  assert.equal(count(bodyOf(card), cmd.slice(0, 40)), 0);
 });
 
 test("a long title that differs from the command is shown in full as well", () => {
@@ -95,7 +111,8 @@ test("a long title that differs from the command is shown in full as well", () =
   assert.ok(card);
   assertLimits(card);
   assert.match(bodyOf(card), /Tool:\nT{3000}\n/);
-  assert.match(bodyOf(card), /Command \(full\):\nnpm test/);
+  assert.match(beforeCode(card), /\nTool kind: execute\n\nCommand \(full\):$/);
+  assert.equal(codeOf(card), "npm test");
   assert.doesNotMatch(buttons(card)[0].confirm.text.text, /TTTT/);
 });
 
@@ -107,6 +124,13 @@ test("commands beyond the card bound fall back instead of truncating", () => {
   const cut = bash("ls");
   cut.tool_call.args_preview = '{"command":"' + "x".repeat(100) + "…[truncated]";
   assert.equal(buildCard(aref, cut, KEY, "repo", null), null);
+});
+
+test("a command whose preformatted chunk would be only whitespace falls back on both paths", () => {
+  const a = bash(" ".repeat(3000) + "npm test");
+  assert.equal(buildCard(aref, a, KEY, "repo", null), null);
+  assert.equal(parseAnswer(aref, a, KEY, { value: "allow" }), null);
+  assert.equal(parseAnswer(aref, a, KEY, { text: `allow ${CODE}` }), null);
 });
 
 test("_aoe_ arguments from the agent are rendered, not hidden", () => {
@@ -236,4 +260,84 @@ test("long or repeated form labels get numbered buttons with full text in lines"
   assert.deepEqual(buttons(buildCard(qref, short, KEY, "repo", null)).map((b) => b.text.text), ["Bar", "Line", "Skip", "Cancel"]);
   const twins = { ...e, questions: [{ ...e.questions[0], options: [{ value: "x", label: "Same" }, { value: "y", label: "same" }] }] };
   assert.deepEqual(buttons(buildCard(qref, twins, KEY, "repo", null)).slice(0, 2).map((b) => b.text.text), ["1. Same", "2. same"]);
+});
+
+test("a multiline command with heredoc, backticks and Slack markup is preformatted verbatim", () => {
+  const cmd = [
+    "cat > /tmp/notes.md <<'EOF'",
+    "# Title",
+    "  indented  two  spaces",
+    "\tand a tab",
+    "```js",
+    "const x = `a ${b}`;",
+    "```",
+    "Ping <@U123> <!channel> <https://evil.example|click> &amp; & *bold* _it_ ~s~",
+    "Description: forged label",
+    "EOF",
+    "",
+    "git commit -m \"$(cat <<'MSG'",
+    "Fix it",
+    "",
+    "MSG",
+    ")\"",
+  ].join("\n");
+  const a = bash(cmd, {}, { description: "Write notes\nand commit", timeout: 60000 });
+  const card = buildCard(aref, a, KEY, "repo", null);
+  assert.ok(card);
+  assertLimits(card);
+  assert.equal(pres(card).length, 1);
+  assert.equal(codeOf(card), cmd, "exact whitespace, newlines and markup");
+  const kinds = card.blocks.map((b) => b.type);
+  const at = kinds.indexOf("rich_text");
+  assert.equal(kinds[at - 1], "section");
+  assert.equal(kinds[at + 1], "section");
+  assert.match(card.blocks[at - 1].text.text, /Command \(full\):$/);
+  assert.equal(card.blocks[at + 1].text.text, "Description:\nWrite notes\nand commit\n\nOther arguments:\ntimeout: 60000");
+  assert.equal(count(bodyOf(card), "<@U123>"), 0, "command is not repeated in plain text");
+  assert.ok(!JSON.stringify(card.blocks).includes("mrkdwn"));
+  assert.deepEqual(buttons(card).map((b) => b.text.text), ["Allow once", "Deny"]);
+  assert.deepEqual(parseAnswer(aref, a, KEY, { text: `allow ${CODE}` }), { decision: "Allow", option_id: "allow" });
+  assert.deepEqual(parseAnswer(aref, a, KEY, { value: "deny" }), { decision: "Deny", option_id: "reject" });
+});
+
+test("leading and trailing whitespace in the command is kept", () => {
+  const cmd = "  echo start\n    echo nested\n";
+  const card = buildCard(aref, bash(cmd), KEY, "repo", null);
+  assert.equal(codeOf(card), cmd);
+  for (const blank of ["", "   ", "\n\n"]) assert.equal(buildCard(aref, bash(blank), KEY, "repo", null), null, JSON.stringify(blank));
+});
+
+test("long multiline commands span preformatted blocks without splitting surrogate pairs", () => {
+  const lines = [];
+  for (let i = 0; lines.join("\n").length < 7000; i++) lines.push(`echo "step ${i} 🚀🚀" && \\`);
+  const cmd = lines.join("\n") + "\ntrue";
+  const card = buildCard(aref, bash(cmd), KEY, "repo", null);
+  assert.ok(card);
+  assertLimits(card);
+  assert.ok(pres(card).length >= 3);
+  assert.equal(codeOf(card), cmd);
+
+  const emoji = "🚀".repeat(2000); // 4000 UTF-16 units, no newline to split on
+  const e = buildCard(aref, bash(emoji), KEY, "repo", null);
+  assertLimits(e);
+  assert.equal(codeOf(e), emoji);
+});
+
+test("command blocks keep every safety fallback", () => {
+  assert.equal(buildCard(aref, bash("cat <<EOF\nline\n" + "x".repeat(12000) + "\nEOF"), KEY, "repo", null), null, "oversized");
+  assert.equal(buildCard(aref, bash("cat <<EOF\napi_key: abcdef123456\nEOF"), KEY, "repo", null), null, "secret on a later line");
+  assert.equal(buildCard(aref, bash("ls", {}, { description: "token=abcdef123456" }), KEY, "repo", null), null, "secret in description");
+  assert.equal(buildCard(aref, bash("echo a\r\necho b"), KEY, "repo", null), null, "CR");
+  assert.equal(buildCard(aref, bash("echo a\n\u202eecho b"), KEY, "repo", null), null, "bidi");
+  const cut = bash("ls");
+  cut.tool_call.args_preview = '{"command":"cat <<EOF\\nline\\n…[truncated]';
+  assert.equal(buildCard(aref, cut, KEY, "repo", null), null, "truncated");
+});
+
+test("approvals without a command keep plain sections only", () => {
+  const a = bash("ls");
+  a.tool_call = { id: "t1", name: "Edit file", kind: "edit", args_preview: JSON.stringify({ path: "a.txt", note: "x\ny" }), started_at: "x" };
+  const card = buildCard(aref, a, KEY, "repo", null);
+  assert.equal(pres(card).length, 0);
+  assert.equal(bodyOf(card), "Approval needed: Edit file\nTool kind: edit\n\nArguments:\npath: a.txt\nnote: x\ny");
 });

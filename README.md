@@ -161,7 +161,7 @@ When the next eligible request arrives, review the details and use a button or f
 
 | What the card asks | How to respond |
 | --- | --- |
-| One-time tool permission | Choose **Allow once** and confirm, or **Deny**. To type instead, send `allow` followed by the six characters on the card, or send `deny`. |
+| One-time tool permission | Choose **Allow once** and confirm, or **Deny**. To type instead, send `allow` followed by the six characters on the card, or send `deny`. The full command appears as preformatted code that preserves line breaks, with other arguments listed outside it. |
 | A list of answers | Select a button or use the command printed on the card, such as `pick 2`. |
 | Form with a choice, text or multiple fields | Choose a button when offered. To type, send one line per field. For example, `1: 2` selects the second option for field 1. Use `1: 1,3` for multiple selections and `2: my comment` for a text field. |
 

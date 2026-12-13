@@ -6,7 +6,10 @@
 //
 // Safety rules:
 //   - Untrusted text is rendered only as plain_text (no mentions, links or
-//     markdown). The fallback `text` is escaped for mrkdwn.
+//     markdown), except a command, which goes verbatim into rich_text
+//     preformatted text elements (also literal, never mrkdwn) so newlines,
+//     indentation and backticks survive. The fallback `text` is escaped for
+//     mrkdwn.
 //   - An approval renders only with complete context: parseable, untruncated
 //     args, no unrendered diffs, no secret-looking content, no invisible or
 //     bidi characters, unique option ids, within size. Every argument is shown
@@ -147,15 +150,22 @@ function approvalPlan(a, code) {
   if (!sameAsCommand && !shortName) lines.push("", "Tool:", tc.name);
   if (kindText) lines.push(`Tool kind: ${kindText}`);
   const skip = new Set();
+  // The command is kept out of `lines`; plan() renders it at index cmdAt.
+  let cmdAt = -1;
   if (command !== null) {
-    lines.push("", "Command (full):", command);
+    lines.push("", "Command (full):");
+    cmdAt = lines.length;
     skip.add("command");
+    if (typeof args.description === "string") {
+      lines.push("Description:", args.description);
+      skip.add("description");
+    }
   }
   if (a.plan && isObj(args) && args.plan === a.plan) skip.add("plan");
   const argText = renderArgs(args, skip);
   if (argText) lines.push("", command !== null ? "Other arguments:" : "Arguments:", argText);
   if (a.plan) lines.push("", "Plan:", a.plan);
-  const raw = [...lines, ...options.flatMap((o) => [o.option_id, o.name])].join("\n");
+  const raw = [...lines, command ?? "", ...options.flatMap((o) => [o.option_id, o.name])].join("\n");
   if (UNSAFE_RE.test(raw)) return null;
   const summary =
     oneLine(isObj(args) ? args.description : null, 120) ??
@@ -181,7 +191,7 @@ function approvalPlan(a, code) {
     buttons.push({ value: "dismiss", label: "Dismiss", body: { decision: "Cancelled" } });
     typed.set("dismiss", { decision: "Cancelled" });
     const pick = confirm ? `pick <number> ${code}` : "pick <number>";
-    return { title: destructive ? "Destructive action" : "Question", lines, buttons, typed, help: `Or reply in this thread with “${pick}” or “dismiss”.`, destructive, summary };
+    return { title: destructive ? "Destructive action" : "Question", lines, buttons, typed, help: `Or reply in this thread with “${pick}” or “dismiss”.`, destructive, summary, command, cmdAt };
   }
 
   const once = options.filter((o) => o.kind === "allow_once");
@@ -205,7 +215,7 @@ function approvalPlan(a, code) {
   }
   let text = `Or reply in this thread with ${help.join(" or ")}.`;
   if (options.length > buttons.length) text += " Other choices are on the dashboard.";
-  return { title: destructive ? "Destructive action" : "Approval needed", lines, buttons, typed, help: text, destructive, summary };
+  return { title: destructive ? "Destructive action" : "Approval needed", lines, buttons, typed, help: text, destructive, summary, command, cmdAt };
 }
 
 function validQuestion(q) {
@@ -302,11 +312,24 @@ function plan(ref, request, key) {
   const p =
     ref.kind === "approval" ? approvalPlan(request, key.slice(0, 6)) : ref.kind === "question" ? questionPlan(request) : null;
   if (!p) return null;
-  const body = clean(p.lines.join("\n")).trim();
+  const text = (ls) => ({ text: clean(ls.join("\n")).trim() });
+  let parts = [text(p.lines)];
+  if (p.command != null) {
+    // A command must reach Slack byte for byte; anything clean() would change fails closed.
+    if (p.command.trim() === "" || clean(p.command) !== p.command) return null;
+    // Slack may reject a whitespace-only preformatted block, so such a chunk fails closed too.
+    const pieces = chunks(p.command);
+    if (pieces.some((c) => c.trim() === "")) return null;
+    parts = [text(p.lines.slice(0, p.cmdAt)), { code: p.command, pieces }, text(p.lines.slice(p.cmdAt))];
+  }
+  parts = parts.filter((x) => (x.code ?? x.text) !== "");
+  const body = parts.map((x) => x.code ?? x.text).join("\n");
   const labels = p.buttons.map((b) => clean(b.label)).join("\n");
   if (!body || body.length > SECTION_MAX * MAX_SECTIONS || SECRET_RES.some((re) => re.test(body) || re.test(labels))) return null;
-  return { ...p, body };
+  return { ...p, parts };
 }
+
+const preformatted = (text) => ({ type: "rich_text", elements: [{ type: "rich_text_preformatted", elements: [{ type: "text", text }] }] });
 
 function dashboardHref(u) {
   if (typeof u !== "string" || u.length > 500) return null;
@@ -345,7 +368,9 @@ export function buildCard(ref, request, key, heading, dashboardLink) {
   const controls = p.buttons.filter((b) => !answers.includes(b));
   const blocks = [
     { type: "header", text: plain(head) },
-    ...chunks(p.body).map((text) => ({ type: "section", text: plain(text) })),
+    ...p.parts.flatMap((x) =>
+      x.code != null ? x.pieces.map(preformatted) : chunks(x.text).map((text) => ({ type: "section", text: plain(text) })),
+    ),
   ];
   if (answers.length) blocks.push({ type: "actions", elements: answers.map(button) });
   if (controls.length) blocks.push({ type: "actions", elements: controls.map(button) });

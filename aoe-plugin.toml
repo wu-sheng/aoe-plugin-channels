@@ -1,6 +1,6 @@
 id = "ws.remotedev.aoe.channels"
 name = "AoE Channels"
-version = "0.7.0"
+version = "0.7.1"
 api_version = 26
 aoe_version = ">=1.28.0, <2.0.0"
 description = "Ask a human in Slack from inside an AoE session, and route their reply back to that exact session. Explicit MCP ask/reply tools with an optional delay that checks local dashboard event metadata. Post to a channel, or to a bot DM where top-level commands list, search and pick sessions and thread replies reach the bound session."
