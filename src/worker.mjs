@@ -10,6 +10,7 @@ import { DashboardEvents, eventsDbPath } from "./dashboard.mjs";
 import { ChannelService } from "./core.mjs";
 import { Adaptive } from "./adaptive.mjs";
 import { NativeReplies } from "./native-replies.mjs";
+import { Transfers } from "./transfers.mjs";
 import { SlackAdapter } from "./slack/adapter.mjs";
 import { loadConfig } from "./config.mjs";
 import { SlackStatus } from "./status.mjs";
@@ -38,6 +39,9 @@ export function startWorker({
   // One-use local reply command for live sessions without the MCP reply tool.
   // Production only by default, so unit tests never hold its listeners.
   dmReturnEnabled = Boolean(statusPath),
+  // Remote Dev Desktop file request events: () => Promise<events|null>. Off
+  // unless given: only the production entrypoint passes the real socket reader.
+  transferEvents,
   log = (msg) => process.stderr.write(`[aoe-channels] ${msg}\n`),
 } = {}) {
   const peer = new Peer({ input, output, log });
@@ -49,6 +53,7 @@ export function startWorker({
   let adapter = null;
   let service = null;
   let adaptive = null;
+  let transfers = null;
   let started = false;
   // Identity (team + both tokens) the running connection verified against.
   // Held only in memory for comparison; never logged.
@@ -165,6 +170,10 @@ export function startWorker({
       });
       const cards = new NativeReplies({ host, channel: adapter, service, dashboard, now, log, modules: nativeModules });
       service.nativeReplies = cards;
+      if (typeof transferEvents === "function" && !stopping) {
+        transfers = new Transfers({ host, channel: adapter, service, readEvents: transferEvents, now, timers, log });
+        transfers.start();
+      }
       adapter.onNativeAction?.((e) => {
         if (!stopping) void cards.handleAction(e).catch(() => log("native card action failed"));
       });
@@ -340,6 +349,7 @@ export function startWorker({
   const shutdown = async () => {
     stopping = true;
     adaptive?.stop();
+    transfers?.stop();
     service?.stopTimers();
     adapter?.stop();
     try {
@@ -366,6 +376,7 @@ export function startWorker({
     getService: () => service,
     getAdapter: () => adapter,
     getAdaptive: () => adaptive,
+    getTransfers: () => transfers,
     getConnector: () => connector,
     getStatus: () => status,
     getDMReturn: () => dmReturn,

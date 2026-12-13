@@ -4,9 +4,12 @@
 // WebSocket and fetch this worker relies on; it has no third-party deps.
 import { startWorker } from "../src/worker.mjs";
 import { slackStatusPath } from "../src/status.mjs";
+import { readTransferEvents, transferSocketPath } from "../src/transfers.mjs";
 
 // Only the production entrypoint publishes the desktop's Slack status file.
-const worker = startWorker({ statusPath: slackStatusPath() });
+// Likewise only it polls the Remote Dev Desktop files socket (read-only).
+const filesSocket = transferSocketPath();
+const worker = startWorker({ statusPath: slackStatusPath(), transferEvents: () => readTransferEvents(filesSocket) });
 
 // Stop cleanly on the host's stop signals: EOF on stdin, or a termination
 // signal. shutdown() closes the Slack socket and removes connector sockets.

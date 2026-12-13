@@ -369,6 +369,38 @@ export class SlackAdapter {
     });
   }
 
+  /**
+   * One top-level reminder for a Remote Dev Desktop file request. Only generic
+   * words, the session label (never for sensitive requests) and an opaque
+   * https link with the validated id; no file names, titles or paths.
+   */
+  async postTransferReminder({ transferId, kind, sensitive, sessionLabel, dashboardUrl, route }) {
+    this.#requireVerified();
+    if (route && (route.team !== this.teamId || route.channel !== this.channelId)) {
+      throw new Error("Slack route changed; reminder dropped");
+    }
+    if (!/^[0-9a-f]{32}$/.test(String(transferId))) throw new Error("bad transfer id");
+    let origin = "";
+    try {
+      const u = new URL(String(dashboardUrl || ""));
+      if (u.protocol === "https:" && !u.username && !u.password) origin = u.origin;
+    } catch {
+      origin = "";
+    }
+    const link = origin ? `\n<${origin}/desktop?transfer=${transferId}|Open the file request in the desktop>` : "";
+    const what = kind === "download" ? "has files ready for you to download" : "is waiting for you to upload files";
+    let who = "An agent session";
+    if (!sensitive && sessionLabel) {
+      who =
+        `*${escapeMrkdwn(sessionLabel.title || "(untitled session)")}* ` +
+        `(\`${escapeMrkdwn(sessionLabel.tool || "agent")}\`, session \`${escapeMrkdwn(sessionLabel.shortId || "")}\`)`;
+    }
+    const text =
+      `:file_folder: *AoE Channels — file request*\n${who} ${what}.\n` +
+      `_Use the desktop to respond; replies here are not delivered._${link}`;
+    await this.#api("chat.postMessage", { channel: this.channelId, text, unfurl_links: false, unfurl_media: false });
+  }
+
   #requireVerified() {
     if (!this.authVerified) {
       throw new Error("Slack auth not verified; refusing to post");

@@ -77,4 +77,8 @@ The desktop sets `autoLeave: true` in `channels.json` to enable the transition. 
 
 While connected, the [status writer](src/status.mjs) can include `auto` with `webWindowMs`, `slackWindowMs`, `nativeWebAt` and `slackAt`. The desktop combines these with its own activity to render the countdown. A more recent Slack message inside the Slack window can make delivery immediate before the countdown expires. The worker makes each delivery decision independently of browser timers.
 
+## File request events
+
+[src/transfers.mjs](src/transfers.mjs) runs its own ten-second loop, separate from the adaptive tick, so completion prompts keep working while Slack is down. The production entrypoint injects the Unix socket reader. Tests inject fakes, and without a reader the loop never starts. Each poll validates the event list (32-hex IDs, known kinds and statuses) and drops anything else. Completion and reminder IDs are written to `transfers.v1` before the session message or Slack post, so each happens at most once. The reminder path calls the existing adaptive policy and `blockingDueAt`, then reads the events and the session list again just before posting. It never changes the state of questions or native reminders.
+
 See [setup and operation](README.md) and the [desktop architecture](https://github.com/wu-sheng/remote-dev-desktop/blob/main/docs/architecture.md#aoe-channels-optional).

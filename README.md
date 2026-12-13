@@ -171,6 +171,15 @@ A reply in a card thread resolves only that request. Continue ordinary chat in t
 
 The worker checks about every five seconds while configured. It records native reminder IDs before posting to avoid repeats after a restart. Delivery is best effort. A failed post can lose a reminder. Old requests from before a destination change and requests older than twice the blocking timeout or one hour, whichever is longer, are skipped.
 
+### File requests
+
+Version 0.8.0 reads Remote Dev Desktop file requests made by agents. The worker polls `GET /control/events` on the desktop's private socket at `$XDG_RUNTIME_DIR/remote-dev-desktop/files.sock` (or `/run/user/<uid>/remote-dev-desktop/files.sock`) every ten seconds. It uses a two-second timeout, a 256 KiB response limit, and only a socket owned by the worker's account. It never writes to the gateway. Without a desktop, the poll returns nothing and the plugin carries on.
+
+- **Completion.** When the user completes an upload or download request, the requesting session gets one fixed message. The message contains only the transfer ID and asks the agent to call `file_request_status`. This works without Slack. The worker records the ID before sending, so a restart or failed send never repeats it. Requests already completed when 0.8.0 first runs are not announced.
+- **Slack reminder.** With adaptive delivery on and a private DM with one allowed user, an active request gets one reminder. Timing follows the rules for blocking native requests: immediately when Leaving, otherwise after the wait or blocking timeout. Before posting, the worker checks again that the request is still active and that its session is live. The reminder contains generic text and a `https://<dashboard_url>/desktop?transfer=<id>` link. For sensitive requests it also omits the session label. It never includes file names, titles or paths. Shared channels get no file reminders. A destination change skips requests created before it.
+
+Dedup state lives in `transfers.v1` and holds at most 200 IDs per list. IDs are removed after the gateway stops listing them. Questions and native reminders keep their existing timing.
+
 ### Desktop activity data
 
 The desktop and worker run under the same workstation account. The desktop writes the mode, online flag and activity and update timestamps to `~/.local/state/remote-dev-desktop/channels.json`. Only tabs using the desktop frame send heartbeats. Full-screen plain AoE windows cannot report their presence this way. A missing or stale state file falls back to the fixed wait when there is no recent Slack activity.
