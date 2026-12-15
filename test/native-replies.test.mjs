@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NativeReplies, fingerprint } from "../src/native-replies.mjs";
+import * as nativeCard from "../src/slack/native-card.mjs";
 import { Peer } from "../src/rpc.mjs";
 import { startWorker } from "../src/worker.mjs";
 import { loadConfig } from "../src/config.mjs";
@@ -306,13 +307,13 @@ const SETTINGS = {
   native_replies: true,
 };
 
-async function worker({ settings = SETTINGS, postError = null } = {}) {
+async function worker({ settings = SETTINGS, postError = null, form = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "aoe-ch-native-"));
   const presencePath = join(dir, "channels.json");
   writeFileSync(presencePath, JSON.stringify({ mode: "leaving", online: true, webAt: 0, updatedAt: T0 }));
-  const mods = fakeApi();
+  const mods = form ? { ...fakeApi({ request: form }), card: nativeCard } : fakeApi();
   mods.api.loadRequest = async (path, ref) => (mods.api.loads++, ref.nonce === "n1" ? mods.api.request : null);
-  const pending = [{ sessionId: "s1", kind: "approval", nonce: "n1", createdAt: T0 - 1000 }];
+  const pending = [{ sessionId: "s1", kind: form ? "question" : "approval", nonce: "n1", createdAt: T0 - 1000 }];
   const readNative = async (p, ids) => ({ webAt: 0, pending: pending.filter((x) => ids.includes(x.sessionId)) });
   const posted = [];
   const updated = [];
@@ -368,6 +369,60 @@ async function worker({ settings = SETTINGS, postError = null } = {}) {
 }
 
 const cardPost = (posted) => posted.find((p) => Array.isArray(p.blocks));
+
+test("e2e: three Claude questions with Other fields submit together, once, from the original DM", async (t) => {
+  const questions = ["Chart", "Theme", "Period"].flatMap((title, i) => [
+    {
+      field_key: `question_${i}`, title, description: `Choose a ${title}`, required: false, kind: "single_select",
+      options: [{ label: "First", value: `first_${i}` }, { label: "Second", value: `second_${i}` }],
+    },
+    { field_key: `question_${i}_custom`, title: "Other", kind: "free_text", required: false, options: [] },
+  ]);
+  const s = await worker({ form: { nonce: "n1", message: "Please answer the following questions.", questions } });
+  t.after(s.stop);
+  const card = cardPost(s.posted);
+  assert.match(card.text, /^1\. Chart .*1\) First .*2\) Second/);
+  assert.match(card.text, /Theme.*First.*Second/);
+  assert.match(card.text, /Period.*First.*Second/);
+  assert.doesNotMatch(JSON.stringify(card), /first_0|second_1/);
+  const menus = card.blocks.filter((b) => b.accessory);
+  assert.deepEqual(menus.map((m) => m.accessory.type), Array(3).fill("static_select"));
+  for (const [i, title] of ["Chart", "Theme", "Period"].entries()) {
+    assert.ok(menus[i].text.text.includes(`Choose a ${title}`));
+    assert.deepEqual(menus[i].accessory.options.map((o) => o.text.text), ["1. First", "2. Second"]);
+  }
+  const submit = card.blocks.find((b) => b.type === "actions").elements[0];
+  assert.equal(submit.text.text, "Submit answers");
+  const values = Object.fromEntries(menus.map(({ block_id, accessory: a }, i) => [
+    block_id, { [a.action_id]: { type: a.type, selected_option: a.options[i % 2] } },
+  ]));
+  let seq = 0;
+  const send = (action, state, user = "U1") => s.ws.deliver({
+    type: "interactive", envelope_id: `multi${++seq}`,
+    payload: {
+      type: "block_actions", team: { id: "T1" }, user: { id: user }, channel: { id: "D1" },
+      container: { type: "message", channel_id: "D1", message_ts: "100.000100" },
+      message: { ts: "100.000100", user: "Ubot" },
+      actions: [action], state: { values: state },
+    },
+  });
+  send(menus[0].accessory, values);
+  send(submit, values, "U2");
+  send(submit, {});
+  await delay(50);
+  assert.equal(s.mods.api.resolves.length, 0);
+  assert.equal(s.posted.length, 2);
+  assert.match(s.posted[1].text, /Check each menu/);
+  send(submit, values);
+  send(submit, values);
+  await delay(100);
+  assert.deepEqual(s.mods.api.resolves.map((r) => r.body), [
+    { action: "accept", answers: { question_0: "first_0", question_1: "second_1", question_2: "first_2" } },
+  ]);
+  assert.equal(s.updated.length, 1);
+  assert.equal(s.messages.length, 0);
+  assert.doesNotMatch(JSON.stringify(s.storage.get("native-cards.v1")), /first_0|second_1|Period/);
+});
 
 test("e2e: a due approval becomes one card; a click resolves it and clears the buttons", async () => {
   const s = await worker();

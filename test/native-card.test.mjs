@@ -208,6 +208,62 @@ test("boolean question offers yes and no buttons", () => {
   assert.equal(parseAnswer(qref, e, KEY, { text: "maybe" }), null);
 });
 
+test("notification previews escape question text, keep option labels, and exclude tool commands", () => {
+  const e = form([q({ title: "Send to <!here>?", options: [{ label: "A & <@U123>", value: "internal" }] })]);
+  const card = buildCard(qref, e, KEY, "Charts", null);
+  assert.match(card.text, /^1\. Send to &lt;!here&gt;\? .*A &amp; &lt;@U123&gt;/);
+  assert.match(card.text, /reply in this thread/i);
+  assert.doesNotMatch(card.text, /internal|<@|<!/);
+  assert.doesNotMatch(buildCard(aref, approval(), KEY, "Prompt", null).text, /npm test/);
+  const big = form([q({ ...select, description: "&".repeat(5000) })]);
+  const preview = buildCard(qref, big, KEY, "Charts", null).text;
+  assert.ok(preview.length <= 4000);
+  assert.match(preview, /…$/);
+  assert.doesNotMatch(preview, /&[a-z]*…$/);
+});
+
+test("submit validates card, field, option and multi-select bounds against the original form", () => {
+  const multi = q({
+    kind: "multi_select", min_items: 2, max_items: 2,
+    options: ["a", "b", "c"].map((value) => ({ value, label: "X".repeat(100) })),
+  });
+  const e = form([multi, q({ field_key: "show", title: "Show?", kind: "boolean" })]);
+  const card = buildCard(qref, e, KEY, "Charts", null);
+  assertSlackLimits(card);
+  const [a, b] = card.blocks.filter((block) => block.accessory);
+  assert.equal(a.accessory.type, "multi_static_select");
+  assert.equal(b.accessory.type, "static_select");
+  assert.ok(a.accessory.options.every((o) => o.text.text.length <= 75));
+  assert.match(a.accessory.options[1].text.text, /^2\. X+…$/);
+  const state = (picks) => ({
+    [a.block_id]: { [a.accessory.action_id]: { type: a.accessory.type, selected_options: picks.map((value) => ({ value })) } },
+    [b.block_id]: { [b.accessory.action_id]: { type: b.accessory.type, selected_option: b.accessory.options[1] } },
+  });
+  const submit = (values, key = KEY) => parseAnswer(qref, e, key, { value: "submit", state: values });
+  const valid = state(["1", "3"]);
+  const expected = { action: "accept", answers: { question_0: ["a", "c"], show: false } };
+  assert.deepEqual(submit(valid), expected);
+  assert.deepEqual(parseAnswer(qref, e, KEY, { text: "1: 1,3\n2: no" }), expected);
+  assert.equal(submit(valid, "b".repeat(24)), null);
+  for (const picks of [[], ["1"], ["1", "1"], ["1", "4"], ["1", "2", "3"], ["1", 2], ["1", "2,3"]]) {
+    assert.equal(submit(state(picks)), null);
+  }
+  for (const invalid of [null, undefined, {}, { ...valid, extra: {} }, { ...valid, [b.block_id]: valid[a.block_id] }]) {
+    assert.equal(submit(invalid), null);
+  }
+  assert.equal(parseAnswer(aref, approval(), KEY, { value: "submit", state: valid }), null);
+  assert.equal(parseAnswer(qref, form([select]), KEY, { value: "submit", state: valid }), null);
+});
+
+test("a single multi-select menu accepts multiple choices without a thread reply", () => {
+  const e = form([{ ...select, kind: "multi_select" }]);
+  const { block_id, accessory } = buildCard(qref, e, KEY, "Charts", null).blocks.find((b) => b.accessory);
+  const state = { [block_id]: { [accessory.action_id]: { type: accessory.type, selected_options: accessory.options } } };
+  assert.deepEqual(parseAnswer(qref, e, KEY, { value: "submit", state }), {
+    action: "accept", answers: { question_0: ["Bar", "line"] },
+  });
+});
+
 test("multi-field form uses typed lines with strict validation", () => {
   const qs = [
     q({ field_key: "pick", kind: "multi_select", title: "Pick", min_items: 1, max_items: 2, options: [{ value: "a", label: "A" }, { value: "b", label: "B" }, { value: "c", label: "C" }] }),

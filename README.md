@@ -157,17 +157,19 @@ native_replies = true
 native_replies_port = 8080  # AoE's local HTTP port
 ```
 
-When the next eligible request arrives, review the details and use a button or follow the instructions **in that card’s thread**. Earlier reminders stay link-only. You can still answer on the website. Once AoE resolves a request, another click cannot approve a later one.
+In version 0.9.0, the Slack notification preview for eligible forms starts with the questions and numbered choices. Previews may be shortened by your device. Open the DM to read each full question and its option descriptions. Use the controls or reply **in that card’s thread**. Earlier reminders keep their original controls. You can still answer on the website. Once AoE resolves a request, another click cannot approve a later one.
 
 | What the card asks | How to respond |
 | --- | --- |
 | One-time tool permission | Choose **Allow once** and confirm, or **Deny**. To type instead, send `allow` followed by the six characters on the card, or send `deny`. The full command appears as preformatted code that preserves line breaks, with other arguments listed outside it. |
 | A list of answers | Select a button or use the command printed on the card, such as `pick 2`. |
-| Form with a choice, text or multiple fields | Choose a button when offered. To type, send one line per field. For example, `1: 2` selects the second option for field 1. Use `1: 1,3` for multiple selections and `2: my comment` for a text field. |
+| One choice or yes/no question | Choose a button to answer immediately. |
+| Several choices or a question allowing multiple selections | Choose answers in each menu, then press **Submit answers** once. You can change your picks before submitting. |
+| Text, custom answers or a mix of field types | Reply in the thread with one line per field. Use `1: 2` for the second option in field 1, `1: 1,3` for multiple selections, or `2: my comment` for a text field. Include all your answers in that reply. Menu selections are separate from typed replies. |
 
 A reply in a card thread resolves only that request. Continue ordinary chat in the session’s conversation thread. Cards expire after 24 hours and can be evicted earlier when storage fills. If the result is uncertain, check the dashboard before acting again.
 
-**Privacy and permissions** — Enabling this sends supported request details, including tool arguments and question options, to Slack. Treat the DM as a place where you can authorize work on the machine. Slack retention policies apply. Only enable this for workloads you can share there. The worker reads the local daemon’s private `serve.token` and submits decisions to AoE over loopback. Configure the port only for a trusted AoE daemon. Use the dashboard for persistent permissions and requests marked dashboard-only. Incomplete, oversized or potentially sensitive previews can trigger this fallback. Pattern checks can miss secrets or flag harmless text.
+**Privacy and permissions** — Enabling this sends supported request details, including tool arguments and question options, to Slack. Form questions and choices may appear on your lock screen if notification previews are enabled. Tool commands stay out of the preview. Treat the DM as a place where you can authorize work on the machine. Slack retention policies apply. Only enable this for workloads you can share there. The worker reads the local daemon’s private `serve.token` and submits decisions to AoE over loopback. Configure the port only for a trusted AoE daemon. Use the dashboard for persistent permissions and requests marked dashboard-only. Incomplete, oversized or potentially sensitive previews can trigger this fallback. Pattern checks can miss secrets or flag harmless text.
 
 The worker checks about every five seconds while configured. It records native reminder IDs before posting to avoid repeats after a restart. Delivery is best effort. A failed post can lose a reminder. Old requests from before a destination change and requests older than twice the blocking timeout or one hour, whichever is longer, are skipped.
 

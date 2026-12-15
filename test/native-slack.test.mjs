@@ -191,7 +191,7 @@ test("postNative posts the card top-level without unfurls; updateNative clears b
   const route = { teamId: TEAM, channelId: DM, userId: USER };
   assert.deepEqual(await t.adapter.postNative({ ...route, text: "Approve?", blocks }), { threadRef: CARD_TS });
   const post = t.calls.find((c) => c.method === "chat.postMessage").body;
-  assert.deepEqual(post, { channel: DM, text: "Approve?", blocks, unfurl_links: false, unfurl_media: false });
+  assert.deepEqual(post, { channel: DM, text: "Approve?", blocks, mrkdwn: false, parse: "none", unfurl_links: false, unfurl_media: false });
 
   await t.adapter.updateNative({ ...route, threadRef: CARD_TS, text: "Approved <!here> & done" });
   const upd = t.calls.find((c) => c.method === "chat.update").body;

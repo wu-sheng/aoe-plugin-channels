@@ -232,6 +232,9 @@ export class SlackAdapter {
     if (!match || typeof a.value !== "string" || !NATIVE_VALUE_RE.test(a.value)) return;
 
     const event = { teamId, channelId, userId, threadRef, key: match[1], value: a.value };
+    // Individual menu changes are acknowledged by Socket Mode but never
+    // submit an answer. Only the submit button carries the full selection.
+    if (a.value === "submit") event.state = p.state?.values;
     try {
       Promise.resolve(this.nativeActionHandler(event)).catch(() => this.log("native action handler failed"));
     } catch {
@@ -257,6 +260,8 @@ export class SlackAdapter {
       channel: this.channelId,
       text,
       blocks,
+      mrkdwn: false,
+      parse: "none",
       unfurl_links: false,
       unfurl_media: false,
     });

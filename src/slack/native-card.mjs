@@ -270,19 +270,22 @@ function questionPlan(e) {
   if (str(e.title, 1000)) lines.push(e.title);
   if (e.message) lines.push(e.message);
   if (str(e.description, 2000)) lines.push(e.description);
-  qs.forEach((q, i) => {
-    lines.push("", `${i + 1}. ${q.title || q.field_key} (${hint(q)})`);
-    if (q.description) lines.push(q.description);
+  const fields = qs.map((q, i) => {
+    const field = [`${i + 1}. ${q.title || q.field_key} (${hint(q)})`];
+    if (q.description) field.push(q.description);
     q.options.forEach((o, j) => {
       const extra = o.description ? ` — ${o.description}` : "";
-      lines.push(`   ${j + 1}) ${o.label}${extra}${o.preview ? " (preview on dashboard)" : ""}`);
+      field.push(`   ${j + 1}) ${o.label}${extra}${o.preview ? " (preview on dashboard)" : ""}`);
     });
+    return field;
   });
 
-  // Buttons answer the form only when one select or boolean field is the
-  // whole required answer; anything else uses typed lines.
-  const pickable = qs.filter((q) => q.kind === "single_select" || q.kind === "boolean");
-  const only = pickable.length === 1 && qs.every((q) => q === pickable[0] || !q.required) ? pickable[0] : null;
+  // Claude pairs each choice with an optional "Other" text field. Keep the
+  // original field numbers for typed replies, including replies to older cards.
+  const pickable = qs.filter((q) => q.options.length || q.kind === "boolean");
+  const canPick = pickable.length > 0 && qs.every((q) => !q.required || pickable.includes(q));
+  const only = canPick && pickable.length === 1 && pickable[0].kind !== "multi_select" ? pickable[0] : null;
+  const menus = canPick && !only;
   const buttons = [];
   if (only?.kind === "single_select") {
     const labels = numberLabels(only.options.map((o) => o.label));
@@ -292,16 +295,20 @@ function questionPlan(e) {
   } else if (only) {
     buttons.push({ value: "yes", label: "Yes", body: accept({ [only.field_key]: true }) });
     buttons.push({ value: "no", label: "No", body: accept({ [only.field_key]: false }) });
+  } else if (menus) {
+    buttons.push({ value: "submit", label: "Submit answers", style: "primary" });
   }
   buttons.push({ value: "skip", label: "Skip", body: { action: "decline" } });
   buttons.push({ value: "cancel", label: "Cancel", body: { action: "cancel" }, style: "danger" });
   const help =
+    (menus ? "Choose an answer in each menu and press Submit answers. " : "") +
+    (menus || only ? "Or reply" : "Reply") +
     (qs.length === 1
-      ? "Or reply in this thread with your answer. "
-      : "Or reply in this thread with one line per answer, such as “1: 2”. ") +
+      ? " in this thread with your answer. "
+      : " in this thread with one line per answer, such as “1: 2”. ") +
     "Use option numbers for choices (commas for several), yes or no, a number, or your text. " +
     "Reply “skip” to continue without answering or “cancel” to stop the tool call.";
-  return { title: "Question", lines, buttons, typed: null, questions: qs, help, destructive: false };
+  return { title: "Question", lines, fields, menus, buttons, typed: null, questions: qs, help, destructive: false };
 }
 
 const accept = (answers) => ({ action: "accept", answers });
@@ -314,6 +321,7 @@ function plan(ref, request, key) {
   if (!p) return null;
   const text = (ls) => ({ text: clean(ls.join("\n")).trim() });
   let parts = [text(p.lines)];
+  if (p.fields) parts.push(...p.fields.map((field, i) => ({ ...text(field), field: i })));
   if (p.command != null) {
     // A command must reach Slack byte for byte; anything clean() would change fails closed.
     if (p.command.trim() === "" || clean(p.command) !== p.command) return null;
@@ -330,6 +338,61 @@ function plan(ref, request, key) {
 }
 
 const preformatted = (text) => ({ type: "rich_text", elements: [{ type: "rich_text_preformatted", elements: [{ type: "text", text }] }] });
+
+// Slack returns the current selections on the submit click. Use card-scoped
+// IDs and option indices only. The original option values stay in AoE.
+function menuFor(q, i, key) {
+  const labels = q.kind === "boolean" ? ["Yes", "No"] : q.options.map((o) => o.label);
+  if (!labels.length) return null;
+  const multi = q.kind === "multi_select";
+  return {
+    block_id: `field:${key}:${i}`,
+    accessory: {
+      type: multi ? "multi_static_select" : "static_select",
+      action_id: `pick:${key}:${i}`,
+      placeholder: plain(multi ? "Choose one or more" : "Choose one"),
+      options: labels.map((label, j) => ({
+        text: plain(cut(`${j + 1}. ${clean(label).replace(/\s+/g, " ").trim()}`, BUTTON_MAX)),
+        value: String(j + 1),
+      })),
+    },
+  };
+}
+
+function submitMenus(p, key, state) {
+  if (!p.menus || !isObj(state)) return null;
+  const lines = [];
+  for (const [i, q] of p.questions.entries()) {
+    const menu = menuFor(q, i, key);
+    if (!menu) continue;
+    const { action_id, type, options } = menu.accessory;
+    const block = state[menu.block_id];
+    const item = block?.[action_id];
+    if (!isObj(block) || Object.keys(block).length !== 1 || item?.type !== type) return null;
+    const picks = type === "static_select" ? [item.selected_option] : item.selected_options;
+    if (!Array.isArray(picks) || !picks.length || picks.length > options.length) return null;
+    if (!picks.every((pick) => options.some((o) => o.value === pick?.value))) return null;
+    const raw = q.kind === "boolean" ? (picks[0].value === "1" ? "yes" : "no") : picks.map((o) => o.value).join(",");
+    lines.push(`${i + 1}: ${raw}`);
+  }
+  return Object.keys(state).length === lines.length ? parseForm(p.questions, lines.join("\n")) : null;
+}
+
+// Put choices before the long session heading and descriptions so even a
+// short notification can show useful options. Retain context for screen readers.
+function notificationText(p, head) {
+  if (!p.questions) return escapeMrkdwn(`${head}: ${p.title}`);
+  const summary = [];
+  for (const [i, q] of p.questions.entries()) {
+    const labels = q.kind === "boolean" ? ["Yes", "No"] : q.options.map((o) => o.label);
+    if (!labels.length) continue;
+    const title = q.title || q.description || q.field_key;
+    const options = labels.map((label, j) => `${j + 1}) ${label}`).join(" · ");
+    summary.push(clean(`${i + 1}. ${title} — ${options}`).replace(/\s+/g, " "));
+  }
+  const preview = [...summary, ...p.parts.map((part) => part.text), p.help, head].join("\n");
+  return cut(escapeMrkdwn(preview), 4000).replace(/&[a-z]*…$/, "…");
+}
 
 function dashboardHref(u) {
   if (typeof u !== "string" || u.length > 500) return null;
@@ -368,16 +431,19 @@ export function buildCard(ref, request, key, heading, dashboardLink) {
   const controls = p.buttons.filter((b) => !answers.includes(b));
   const blocks = [
     { type: "header", text: plain(head) },
-    ...p.parts.flatMap((x) =>
-      x.code != null ? x.pieces.map(preformatted) : chunks(x.text).map((text) => ({ type: "section", text: plain(text) })),
-    ),
+    ...p.parts.flatMap((x) => {
+      if (x.code != null) return x.pieces.map(preformatted);
+      const sections = chunks(x.text).map((text) => ({ type: "section", text: plain(text) }));
+      if (p.menus && x.field != null) Object.assign(sections[0], menuFor(p.questions[x.field], x.field, key));
+      return sections;
+    }),
   ];
   if (answers.length) blocks.push({ type: "actions", elements: answers.map(button) });
   if (controls.length) blocks.push({ type: "actions", elements: controls.map(button) });
   blocks.push({ type: "context", elements: [plain(p.help)] });
   const href = dashboardHref(dashboardLink);
   if (href) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: `<${escapeMrkdwn(href)}|Open the AoE dashboard>` }] });
-  return { text: escapeMrkdwn(cut(`${head}: ${p.title}`, 300)), blocks };
+  return { text: notificationText(p, head), blocks };
 }
 
 // Slack delivers typed text with &<> escaped and links as <url|label>.
@@ -446,7 +512,7 @@ function parseForm(qs, text) {
 }
 
 /**
- * @param {{value?:string, text?:string}} input value from a button, text from a thread reply
+ * @param {{value?:string, text?:string, state?:object}} input button and menu state, or a thread reply
  * @returns {object|null} REST body for AoE, or null if invalid
  */
 export function parseAnswer(ref, request, key, input) {
@@ -456,6 +522,7 @@ export function parseAnswer(ref, request, key, input) {
   if (hasValue === (input.text !== undefined)) return null;
   if (hasValue) {
     if (typeof input.value !== "string" || !VALUE_RE.test(input.value)) return null;
+    if (input.value === "submit") return submitMenus(p, key, input.state);
     return p.buttons.find((b) => b.value === input.value)?.body ?? null;
   }
   if (p.questions) {

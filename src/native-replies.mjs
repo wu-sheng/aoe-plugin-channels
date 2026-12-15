@@ -255,7 +255,7 @@ export class NativeReplies {
     if (!e || !KEY_RE.test(String(e.key)) || !str(e.value, 64) || !VALUE_RE.test(e.value) || !str(e.threadRef, 64)) return;
     if (!this.#allowed(e)) return;
     try {
-      await this.#answer(e, e.key, { value: e.value }, true);
+      await this.#answer(e, e.key, { value: e.value, state: e.state }, true);
     } catch {
       this.log("native card action failed");
     }
@@ -317,7 +317,12 @@ export class NativeReplies {
     } catch {
       body = null;
     }
-    if (!body) return this.#feedback(e, rec.ts, TEXT.invalid);
+    if (!body) {
+      const message = input.value === "submit" && ref.kind === "question"
+        ? "Nothing was sent. Check each menu and submit again, or type your answers in this thread using the field numbers."
+        : TEXT.invalid;
+      return this.#feedback(e, rec.ts, message);
+    }
     // Unchanged, still allowed and in date: checked again after every await before AoE sees anything.
     const usable = (r) =>
       this.#matches(r, e) && r.h === rec.h && fresh(r, this.now()) && this.#allowed(e) &&
